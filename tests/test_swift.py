@@ -1,7 +1,10 @@
 """Swift functions score the way a reader of the source would count branches."""
-
 import json
+import os
+import re
 from pathlib import Path
+
+import pytest
 
 from crapper.cli import run
 from crapper.coverage import SwiftFile, parse_swift_coverage
@@ -904,6 +907,7 @@ def _which(found: dict[str, str]):
     return lambda name: found.get(name)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="fakes swift/xcrun with sh scripts")
 def test_xcrun_finds_llvm_cov_when_it_is_not_beside_swift(tmp_path, monkeypatch):
     llvm = tmp_path / "XcodeDefault.xctoolchain" / "usr" / "bin" / "llvm-cov"
     llvm.parent.mkdir(parents=True)
@@ -1051,6 +1055,7 @@ def test_a_bare_tests_file_is_not_the_test_binary(tmp_path):
     assert swift_test_binary(tmp_path) == packaged
 
 
+@pytest.mark.skipif(os.name == "nt", reason="fakes swift/xcrun with sh scripts")
 def test_show_bin_path_is_preferred_to_another_build_product(tmp_path, monkeypatch):
     swift = _swift_stub(tmp_path / "swift")
     chosen = _xctest_binary(tmp_path, "products", "ZedTests")
@@ -1063,6 +1068,7 @@ def test_show_bin_path_is_preferred_to_another_build_product(tmp_path, monkeypat
     assert swift_test_binary(tmp_path) == chosen
 
 
+@pytest.mark.skipif(os.name == "nt", reason="fakes swift/xcrun with sh scripts")
 def test_a_relative_show_bin_path_is_inside_the_package(tmp_path, monkeypatch):
     swift = _swift_stub(tmp_path / "swift")
     chosen = _xctest_binary(tmp_path, "products", "ZedTests")

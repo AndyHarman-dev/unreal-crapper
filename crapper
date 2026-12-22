@@ -2,8 +2,16 @@
 # Run the CRAP tool, creating a local virtualenv on first use.
 ROOT=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
 PY="$ROOT/.venv/bin/python"
-if [ ! -x "$PY" ]; then
-  python3 -m venv "$ROOT/.venv"
-  "$ROOT/.venv/bin/pip" install -e "$ROOT"
+# Git Bash and other Windows shells: the virtualenv keeps python in Scripts/.
+[ -x "$PY" ] || [ ! -x "$ROOT/.venv/Scripts/python.exe" ] || PY="$ROOT/.venv/Scripts/python.exe"
+STAMP="$ROOT/.venv/.installed"
+if [ -f "$STAMP" ]; then
+  exec "$PY" -m crapper "$@"
 fi
+if [ ! -x "$PY" ]; then
+  python3 -m venv "$ROOT/.venv" || python -m venv "$ROOT/.venv"
+  [ -x "$PY" ] || PY="$ROOT/.venv/Scripts/python.exe"
+fi
+"$PY" -m pip install -e "$ROOT" || exit 1
+touch "$STAMP"
 exec "$PY" -m crapper "$@"
