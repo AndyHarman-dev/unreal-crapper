@@ -3,6 +3,8 @@
 import os
 from pathlib import Path
 
+from crapper import unreal
+
 EXTENSIONS = {
     ".clj": "clojure",
     ".cljc": "clojure",
@@ -21,9 +23,17 @@ EXTENSIONS = {
     ".rs": "rust",
     ".py": "python",
     ".swift": "swift",
+    ".cpp": "cpp",
+    ".cc": "cpp",
+    ".cxx": "cpp",
+    ".h": "cpp",
+    ".hh": "cpp",
+    ".hpp": "cpp",
+    ".hxx": "cpp",
+    ".inl": "cpp",
 }
 
-SKIP_DIRS = {
+SKIP_DIRS = unreal.SKIP_DIRS | {
     ".git",
     ".hg",
     ".svn",
@@ -73,9 +83,22 @@ JS_TEST_SUFFIXES = (
 def language_of(path: str | Path) -> str | None:
     file_path = Path(path)
     name = file_path.name
-    if name.endswith(".d.ts"):
+    if name.endswith(".d.ts") or unreal.is_generated_name(file_path):
         return None
     return EXTENSIONS.get(file_path.suffix)
+
+
+CPP_TEST_SUFFIXES = (".spec.cpp", "Test.cpp", "Tests.cpp")
+
+
+def _cpp_test(file_path: Path) -> bool:
+    """`*.spec.cpp`, `*Test(s).cpp`, or anything under `Test/`, `Tests/` or a `*Tests` module."""
+
+    if EXTENSIONS.get(file_path.suffix) != "cpp":
+        return False
+    if file_path.name.endswith(CPP_TEST_SUFFIXES):
+        return True
+    return any(part == "Test" or part.endswith("Tests") for part in file_path.parent.parts)
 
 
 def _swift_test(file_path: Path) -> bool:
@@ -86,6 +109,12 @@ def _swift_test(file_path: Path) -> bool:
     if file_path.name.endswith("Tests.swift"):
         return True
     return any(part.endswith("Tests") for part in file_path.parts)
+
+
+def _target_test(file_path: Path) -> bool:
+    """Languages whose tests live in a `*Tests` target or module: Swift and C++."""
+
+    return _swift_test(file_path) or _cpp_test(file_path)
 
 
 def is_test_file(path: str | Path) -> bool:
@@ -101,7 +130,7 @@ def is_test_file(path: str | Path) -> bool:
         return True
     if name.endswith("_test.py") or (name.startswith("test_") and name.endswith(".py")):
         return True
-    if _swift_test(file_path):
+    if _target_test(file_path):
         return True
     return any(part in TEST_DIRS for part in file_path.parts)
 

@@ -360,7 +360,7 @@ def _skip_literal(data: bytes, i: int) -> int | None:
 
 
 def _directive_end(data: bytes, i: int) -> int:
-    """End of the preprocessor line starting at `i`, following `\` continuations.
+    """End of the preprocessor line starting at `i`, following `\\` continuations.
 
     The body is walked, not jumped to the newline, so a block comment opened
     inside the directive extends it to the comment's end. A macro written

@@ -46,7 +46,10 @@ and prints a report sorted worst first.
 
 Languages: Clojure (.clj .cljc .cljs .bb), Java (.java), Go (.go),
 TypeScript and JavaScript (.ts .tsx .mts .cts .js .jsx .mjs .cjs),
-Rust (.rs), Python (.py), Swift (.swift).
+Rust (.rs), Python (.py), Swift (.swift),
+C++ (.cpp .cc .cxx .h .hh .hpp .hxx .inl; Unreal Engine macros understood).
+C++ coverage is read from LCOV that --coverage-command writes under
+target/coverage/.
 
 Options:
   -h, --help                    Print this help and exit.

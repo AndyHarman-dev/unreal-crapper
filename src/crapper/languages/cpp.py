@@ -1,0 +1,267 @@
+"""C++ functions and cyclomatic complexity, with Unreal Engine macros rewritten first.
+
+The source goes through `cpp_preprocess`, which keeps byte offsets and line
+numbers, so every span below points into the original file. Unreal files
+(see `unreal.is_unreal_source`) get the `unreal` rule set; any other C++ gets
+`generic`.
+
+Entries are `function_definition` nodes with a body: free functions, inline
+and out-of-line methods, constructors, destructors and operators. `= default`,
+`= delete` and pure virtuals have no body and are not entries. A lambda, or a
+local class inside a function, stays inside the enclosing function.
+
+Decisions: `if` (so each `else if`), `for`, range `for`, `while`, `do`,
+`catch`, each `case` and `default`, `?:`, and each `&&` / `||` / `and` / `or`.
+Unreal asserts and logging (`check`, `ensure`, `UE_LOG`, ...) are not control
+flow, so nothing inside their parentheses counts.
+
+Namespace: the Unreal module (nearest `*.Build.cs`), else the file's path,
+then the C++ namespaces and classes around the function and the class named
+in an out-of-line definition, joined with `.`: `Game.AFooActor`.
+"""
+
+from __future__ import annotations
+
+import sys
+
+from crapper import unreal
+from crapper.languages.cpp_preprocess import GENERIC, UNREAL, Rules, preprocess
+from crapper.languages.treesitter import (
+    absolute_path,
+    complexity,
+    end_line,
+    node_text,
+    parse,
+    start_line,
+    strip_root,
+    strip_src,
+)
+from crapper.model import Function
+
+_DECISIONS = frozenset(
+    {
+        "if_statement",
+        "for_statement",
+        "for_range_loop",
+        "while_statement",
+        "do_statement",
+        "catch_clause",
+        "case_statement",
+        "conditional_expression",
+    }
+)
+_LOGIC = frozenset({"&&", "||", "and", "or"})
+_CLASSES = frozenset({"class_specifier", "struct_specifier", "union_specifier"})
+_EXECUTABLE = frozenset({"function_definition", "lambda_expression"})
+_DECLARATOR_WRAPPERS = frozenset(
+    {"pointer_declarator", "reference_declarator", "parenthesized_declarator", "attributed_declarator"}
+)
+
+
+def _is_decision(node) -> bool:
+    if node.type in _DECISIONS:
+        return True
+    if node.type != "binary_expression":
+        return False
+    operator = node.child_by_field_name("operator")
+    return operator is not None and operator.type in _LOGIC
+
+
+def _call_name(data: bytes, node) -> str | None:
+    function = node.child_by_field_name("function")
+    if function is None or function.type != "identifier":
+        return None
+    return node_text(data, function)
+
+
+def _skipper(data: bytes, rules: Rules):
+    def skip(node) -> bool:
+        if node.type == "field_declaration_list":
+            return True  # a local class: its methods are not this function's
+        if node.type == "call_expression":
+            name = _call_name(data, node)
+            return name is not None and rules.is_statement(name)
+        return False
+
+    return skip
+
+
+def _inside_executable(node) -> bool:
+    current = node.parent
+    while current is not None:
+        if current.type in _EXECUTABLE:
+            return True
+        current = current.parent
+    return False
+
+
+def _function_declarator(node):
+    """The `function_declarator` under a definition's declarator, through `*`, `&` and parentheses."""
+
+    current = node.child_by_field_name("declarator")
+    while current is not None and current.type in _DECLARATOR_WRAPPERS:
+        current = current.child_by_field_name("declarator") or _last_named(current)
+    return current
+
+
+def _last_named(node):
+    named = [child for child in node.children if child.is_named]
+    return named[-1] if named else None
+
+
+def _scope_name(data: bytes, node) -> str:
+    if node.type == "template_type":
+        name = node.child_by_field_name("name")
+        if name is not None:
+            return node_text(data, name)
+    return node_text(data, node)
+
+
+def _operator_cast_name(data: bytes, node) -> str:
+    target = node.child_by_field_name("type")
+    if target is None:
+        return "operator"
+    return "operator " + node_text(data, target)
+
+
+def _split_name(data: bytes, node) -> tuple[list[str], str] | None:
+    """(qualifier segments, function name) of a declarator name such as `ns::AFoo::Bar`."""
+
+    scopes: list[str] = []
+    current = node
+    while current is not None and current.type == "qualified_identifier":
+        scope = current.child_by_field_name("scope")
+        if scope is not None:
+            scopes.append(_scope_name(data, scope))
+        current = current.child_by_field_name("name")
+    if current is None:
+        return None
+    if current.type == "operator_cast":
+        return scopes, _operator_cast_name(data, current)
+    if current.type == "template_function":
+        current = current.child_by_field_name("name") or current
+    return scopes, node_text(data, current)
+
+
+def _definition_name(data: bytes, node) -> tuple[list[str], str] | None:
+    declarator = _function_declarator(node)
+    if declarator is None:
+        return None
+    if declarator.type == "operator_cast":
+        return [], _operator_cast_name(data, declarator)
+    if declarator.type == "qualified_identifier":
+        return _split_name(data, declarator)
+    if declarator.type != "function_declarator":
+        return None
+    name = declarator.child_by_field_name("declarator")
+    if name is None:
+        return None
+    return _split_name(data, name)
+
+
+def _class_name(data: bytes, node) -> str | None:
+    name = node.child_by_field_name("name")
+    if name is None:
+        return None
+    if name.type == "qualified_identifier":
+        split = _split_name(data, name)
+        return split[1] if split else None
+    return _scope_name(data, name)
+
+
+def _namespace_names(data: bytes, node) -> list[str]:
+    name = node.child_by_field_name("name")
+    if name is None:
+        return []  # anonymous namespace
+    return [
+        node_text(data, child) for child in name.children if child.type == "namespace_identifier"
+    ] or [node_text(data, name)]
+
+
+def _enclosing_scopes(data: bytes, node) -> list[str]:
+    names: list[str] = []
+    current = node.parent
+    while current is not None:
+        if current.type in _CLASSES:
+            name = _class_name(data, current)
+            if name:
+                names.append(name)
+        elif current.type == "namespace_definition":
+            names.extend(reversed(_namespace_names(data, current)))
+        current = current.parent
+    names.reverse()
+    return names
+
+
+def _path_module(path: str, source_root: str | None) -> str:
+    relative = strip_src(strip_root(path.replace("\\", "/"), source_root))
+    return relative.rsplit(".", 1)[0].replace("/", ".")
+
+
+def _has_error(node) -> bool:
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        if current.type == "ERROR" or current.is_missing:
+            return True
+        if current.has_error:
+            stack.extend(current.children)
+    return False
+
+
+def _warn_parse_errors(path: str, functions: list[str]) -> None:
+    shown = ", ".join(functions[:3])
+    more = f" and {len(functions) - 3} more" if len(functions) > 3 else ""
+    print(
+        f"{path}: C++ parse error inside {shown}{more}; complexity may be off.",
+        file=sys.stderr,
+    )
+
+
+def functions_in_source(
+    source: str, path: str, project_root: str | None = None
+) -> list[Function]:
+    if unreal.has_generated_banner(source):
+        return []
+    file = absolute_path(path, project_root)
+    is_unreal = unreal.is_unreal_source(file)
+    rules = UNREAL if is_unreal else GENERIC
+    module = (unreal.module_of(file) if is_unreal else None) or _path_module(path, project_root)
+    data, tree = parse(preprocess(source, rules).text, "cpp")
+    skip = _skipper(data, rules)
+    found: list[Function] = []
+    broken: list[str] = []
+    stack = [tree.root_node]
+    while stack:
+        node = stack.pop()
+        if node.type == "function_definition" and not _inside_executable(node):
+            _collect(data, node, module, path, skip, found, broken)
+        stack.extend(reversed(node.children))
+    if broken:
+        _warn_parse_errors(path, broken)
+    return found
+
+
+def _collect(data, node, module, path, skip, found, broken) -> None:
+    if node.child_by_field_name("body") is None:
+        return  # = default, = delete
+    split = _definition_name(data, node)
+    if split is None:
+        return
+    qualifiers, name = split
+    namespace = ".".join([module, *_enclosing_scopes(data, node), *qualifiers])
+    if _has_error(node):
+        broken.append(name)
+    found.append(
+        Function(
+            name=name,
+            namespace=namespace,
+            complexity=complexity(node, _is_decision, skip),
+            start_line=start_line(node),
+            end_line=end_line(node),
+            path=path,
+            language="cpp",
+            start_byte=node.start_byte,
+            end_byte=node.end_byte,
+        )
+    )

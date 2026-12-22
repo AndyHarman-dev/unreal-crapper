@@ -945,6 +945,11 @@ def _cover_present(root: Path, files: list[Path]) -> None:
     for language in ("clojure", "java", "go", "typescript", "python", "rust", "swift"):
         if language in languages:
             _COVERERS[language](root, files)
+    if "cpp" in languages:
+        _warn(
+            "C++ has no built-in coverage runner yet. C++ functions score 0%. "
+            "Use --no-coverage, or --coverage-command that writes LCOV under target/coverage/."
+        )
 
 
 def run_coverage(root: Path, files: list[Path], command: str | None) -> int:
