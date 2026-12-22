@@ -155,13 +155,13 @@ FakeRun.command_has_flag = _command_has_flag
 
 
 def test_a_root_with_p4_special_characters_is_escaped(tmp_path):
-    odd = tmp_path / "Zombie#2"
+    odd = tmp_path / "Game#2"
     odd.mkdir()
     run = FakeRun(stdout="")
     vcs.p4_changed_files(odd, run=run)
     passed = run.calls[0][0][-1]
-    assert passed.endswith("Zombie%232\\...")
-    assert "Zombie#2" not in passed
+    assert passed.endswith("Game%232\\...")
+    assert "Game#2" not in passed
 
 
 def test_not_in_client_view_is_an_error_not_a_success(tmp_path):

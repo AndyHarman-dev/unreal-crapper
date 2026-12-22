@@ -76,8 +76,37 @@ def is_unreal_source(file: str | Path) -> bool:
 def module_of(file: str | Path) -> str | None:
     """Name of the module that owns the file, from the nearest `*.Build.cs`."""
 
+    found = module_dir(file)
+    return None if found is None else _build_cs_module(found)
+
+
+def module_name(directory: Path) -> str | None:
+    """The module whose `*.Build.cs` is in `directory`, or None."""
+
+    return _build_cs_module(directory)
+
+
+def module_dir(file: str | Path) -> Path | None:
+    """The directory holding the nearest `*.Build.cs` above the file."""
+
     for directory in _ancestors(Path(file).resolve()):
-        module = _build_cs_module(directory)
-        if module is not None:
-            return module
+        if _build_cs_module(directory) is not None:
+            return directory
+    return None
+
+
+def owner_dir(directory: Path) -> Path | None:
+    """The project or plugin that holds a module: nearest `*.uproject` or `*.uplugin` dir."""
+
+    for candidate in (directory, *directory.parents):
+        if next(candidate.glob("*.uproject"), None) or next(candidate.glob("*.uplugin"), None):
+            return candidate
+    return None
+
+
+def nearest_uproject(file: str | Path) -> Path | None:
+    for directory in _ancestors(Path(file).resolve()):
+        found = sorted(directory.glob("*.uproject"))
+        if found:
+            return found[0]
     return None

@@ -22,6 +22,7 @@ from crapper.discover import (
 from crapper.metrics import write_metrics
 from crapper.report import format_report
 from crapper.runners import run_coverage
+from crapper.unreal_coverage import CoverageBlocked
 from crapper import ubconfig, vcs
 
 _SKIPPED_DIRS = ", ".join(sorted(SKIP_DIRS | TEST_DIRS))
@@ -48,10 +49,9 @@ Languages: Clojure (.clj .cljc .cljs .bb), Java (.java), Go (.go),
 TypeScript and JavaScript (.ts .tsx .mts .cts .js .jsx .mjs .cjs),
 Rust (.rs), Python (.py), Swift (.swift),
 C++ (.cpp .cc .cxx .h .hh .hpp .hxx .inl; Unreal Engine macros understood).
-C++ coverage is read from LCOV that --coverage-command writes under
-target/coverage/. A project's own macros go under [macros] in the nearest
-.ubmode/unreal.toml: erase, stub, keep (never rewrite) and rewrite
-(NAME = "replacement no longer than NAME").
+A project's own macros go under [macros] in the nearest .ubmode/unreal.toml:
+erase, stub, keep (never rewrite) and rewrite (NAME = "replacement no longer
+than NAME").
 
 Options:
   -h, --help                    Print this help and exit.
@@ -66,6 +66,9 @@ Options:
   --coverage-command <cmd>      Run this command instead of the per-language
                                 coverage tools, then read the reports it wrote.
   --threshold <number>          Exit 2 when the worst CRAP score is above this.
+  --test-filter <filter>        Unreal C++: the automation test name prefix to
+                                measure coverage with. Overrides [tests]
+                                default_filter in .ubmode/unreal.toml.
 
 Arguments:
   path              File or directory to analyze. Test paths are included when
@@ -85,6 +88,11 @@ Coverage, when it is produced:
   Python       coverage.py LCOV, via pytest or unittest, per project
   Swift        swift test --enable-code-coverage, then llvm-cov JSON;
                or xcodebuild test and xcrun xccov view --report --json
+  C++ Unreal   OpenCppCoverage around UnrealEditor-Cmd running the automation
+               filter, minus a cached editor-startup run; stops with exit 3
+               when the build is stale or nothing can be measured
+  C++ other    no runner; Cobertura (*.cobertura.xml) or LCOV that
+               --coverage-command writes under target/coverage/
 
 uml-viewer joins .metrics/crap.edn on :namespace and :name.
   Clojure      the ns, and the defn name
@@ -110,6 +118,7 @@ class Options:
     coverage_command: str | None = None
     threshold: float | None = None
     changed: bool = False
+    test_filter: str | None = None
 
 
 def _take(args: list[str], index: int, option: str) -> str:
@@ -130,6 +139,10 @@ def _set_coverage_command(options: Options, value: str) -> None:
     options.coverage_command = value
 
 
+def _set_test_filter(options: Options, value: str) -> None:
+    options.test_filter = value
+
+
 def _set_threshold(options: Options, value: str) -> None:
     try:
         options.threshold = float(value)
@@ -143,6 +156,7 @@ _VALUED = {
     "--root": _set_root,
     "--coverage-command": _set_coverage_command,
     "--threshold": _set_threshold,
+    "--test-filter": _set_test_filter,
 }
 _FLAGS = {
     "--no-coverage": "no_coverage",
@@ -325,7 +339,7 @@ def _coverage_bundle(options: Options, root: Path, files: list[Path]):
         return None
     if options.use_existing_coverage:
         return load_bundle(root)
-    status = run_coverage(root, files, options.coverage_command)
+    status = run_coverage(root, files, options.coverage_command, test_filter=options.test_filter)
     if options.coverage_command and status not in (0, None):
         return CoverageBundle()
     return load_bundle(root)
@@ -363,8 +377,13 @@ def run(argv: list[str] | None = None) -> int:
     except ubconfig.ConfigError as exc:
         print(str(exc), file=sys.stderr)
         return 1
+    try:
+        bundle = _coverage_bundle(options, root, files)
+    except CoverageBlocked as exc:
+        print(f"C++ coverage could not be measured: {exc}", file=sys.stderr)
+        return 3
 
-    entries = analyze_files(files, root, _coverage_bundle(options, root, files))
+    entries = analyze_files(files, root, bundle)
     metrics = write_metrics(entries, root)
     print(format_report(entries), end="", flush=True)
     print(f"Wrote {metrics}", file=sys.stderr)

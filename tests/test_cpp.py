@@ -206,10 +206,10 @@ def test_discovery_skips_generated_files_build_output_and_tests(tmp_path):
     assert not is_test_file("Source/Game/Private/AbilitySpec.cpp")
 
 
-def test_coverage_warns_that_cpp_has_no_runner_yet(tmp_path, capsys):
+def test_coverage_warns_that_cpp_outside_unreal_has_no_runner(tmp_path, capsys):
     source = _write(tmp_path, "main.cpp", "int main() { return 0; }\n")
     assert run_coverage(tmp_path, [source], None) == 0
-    assert "C++ has no built-in coverage runner yet" in capsys.readouterr().err
+    assert "C++ outside an Unreal project has no built-in coverage runner" in capsys.readouterr().err
 
 
 def test_cpp_rows_reach_the_snapshot_and_read_lcov(tmp_path):

@@ -205,7 +205,7 @@ def test_selects_directories_filters_and_changed_files(tmp_path, monkeypatch, ca
 def test_run_asks_for_coverage_when_it_is_enabled(tmp_path, monkeypatch):
     _write(tmp_path, "src/demo/core.clj", "(ns demo.core)\n\n(defn choose [x]\n  x)\n")
     called = []
-    monkeypatch.setattr("crapper.cli.run_coverage", lambda *args: called.append(args))
+    monkeypatch.setattr("crapper.cli.run_coverage", lambda *args, **kwargs: called.append(args))
     assert run(["--root", str(tmp_path), "--coverage-command", "true"]) == 0
     assert called
 

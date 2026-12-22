@@ -1,10 +1,21 @@
 """Per-project settings in `.ubmode/unreal.toml`, starting with the project's own macros.
 
-The nearest `.ubmode/unreal.toml` above a source file applies to it. Only the
-`[macros]` table is read here; the other tables belong to later features and
-are left alone.
+The nearest `.ubmode/unreal.toml` above a source file applies to it. The
+tables read here are `[macros]`, and `[project]`, `[tests]`, `[coverage]` for
+the Unreal coverage runner (`UnrealSettings`); other tables are left alone.
 
 ```toml
+[project]
+engine = "C:/Epic/UE_5.8"      # else found from the .uproject's EngineAssociation
+
+[tests]
+default_filter = "Game.Inventory"   # crapper --test-filter overrides it
+nullrhi = true                 # false for tests that need rendering
+timeout_seconds = 3600         # per editor run
+
+[coverage]
+opencppcoverage = "C:/Program Files/OpenCppCoverage/OpenCppCoverage.exe"
+
 [macros]
 erase = ["MY_DIAG_PREFIX"]     # blank NAME, and its (...) when written as a call
 stub  = ["MY_DECLARE_THING"]   # NAME(...) becomes an empty declaration
@@ -81,14 +92,71 @@ def check_files(files: list[Path]) -> None:
 
     for config in {config_for(file) for file in files}:
         load_macros(config)
+        load_settings(config)
+
+
+@dataclass(frozen=True)
+class UnrealSettings:
+    """How to run the project's automation tests under coverage. All optional."""
+
+    uproject: str | None = None  # relative to the config's folder; else the nearest *.uproject
+    engine: str | None = None  # engine root; else from the .uproject's EngineAssociation
+    test_filter: str | None = None  # automation test name prefix
+    nullrhi: bool = True  # -nullrhi: faster, breaks tests that need rendering
+    timeout_seconds: int = 3600  # per editor run
+    opencppcoverage: str | None = None  # OpenCppCoverage.exe; else PATH or the default install
+
+
+# table -> key -> (UnrealSettings field, type)
+_SETTINGS = {
+    "project": {"uproject": ("uproject", str), "engine": ("engine", str)},
+    "tests": {
+        "default_filter": ("test_filter", str),
+        "nullrhi": ("nullrhi", bool),
+        "timeout_seconds": ("timeout_seconds", int),
+    },
+    "coverage": {"opencppcoverage": ("opencppcoverage", str)},
+}
+
+
+@lru_cache(maxsize=64)
+def load_settings(config: Path | None) -> UnrealSettings:
+    if config is None:
+        return UnrealSettings()
+    data = _toml(config)
+    values = {}
+    for table, keys in _SETTINGS.items():
+        values.update(_table_values(config, table, data.get(table, {}), keys))
+    return UnrealSettings(**values)
+
+
+def _table_values(config: Path, table: str, section, keys: dict) -> dict:
+    if not isinstance(section, dict):
+        raise ConfigError(f"{config}: [{table}] must be a table")
+    unknown = sorted(set(section) - set(keys))
+    if unknown:
+        raise ConfigError(
+            f"{config}: unknown [{table}] key {', '.join(unknown)}; expected {', '.join(sorted(keys))}"
+        )
+    values = {}
+    for key, (field_name, kind) in keys.items():
+        if key not in section:
+            continue
+        if type(section[key]) is not kind:
+            raise ConfigError(f"{config}: {table}.{key} must be a {kind.__name__}")
+        values[field_name] = section[key]
+    return values
+
+
+def _toml(config: Path) -> dict:
+    try:
+        return tomllib.loads(config.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, tomllib.TOMLDecodeError) as exc:
+        raise ConfigError(f"{config}: {exc}") from None
 
 
 def _macros_table(config: Path) -> dict:
-    try:
-        data = tomllib.loads(config.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, tomllib.TOMLDecodeError) as exc:
-        raise ConfigError(f"{config}: {exc}") from None
-    table = data.get("macros", {})
+    table = _toml(config).get("macros", {})
     if not isinstance(table, dict):
         raise ConfigError(f"{config}: [macros] must be a table")
     unknown = sorted(set(table) - _KEYS)

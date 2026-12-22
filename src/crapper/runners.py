@@ -944,24 +944,42 @@ _COVERERS = {
 }
 
 
-def _cover_present(root: Path, files: list[Path]) -> None:
+def _cover_cpp(root: Path, files: list[Path], test_filter: str | None) -> None:
+    """Unreal C++ runs the project's automation tests; other C++ has no runner."""
+
+    from crapper import unreal
+    from crapper.unreal_coverage import measure  # imports coverage, which imports this module
+
+    cpp = [Path(file) for file in files if language_of(file) == "cpp"]
+    engine = [file for file in cpp if unreal.is_unreal_source(file)]
+    if engine:
+        measure(root, engine, test_filter)
+    if len(engine) < len(cpp):
+        _warn(
+            "C++ outside an Unreal project has no built-in coverage runner. Those functions "
+            "score 0%. Use --no-coverage, or --coverage-command that writes Cobertura "
+            "(*.cobertura.xml) or LCOV under target/coverage/."
+        )
+
+
+def _cover_present(root: Path, files: list[Path], test_filter: str | None = None) -> None:
     languages = _languages_in(files)
     for language in ("clojure", "java", "go", "typescript", "python", "rust", "swift"):
         if language in languages:
             _COVERERS[language](root, files)
     if "cpp" in languages:
-        _warn(
-            "C++ has no built-in coverage runner yet. C++ functions score 0%. "
-            "Use --no-coverage, or --coverage-command that writes LCOV under target/coverage/."
-        )
+        _cover_cpp(root, files, test_filter)
 
 
-def run_coverage(root: Path, files: list[Path], command: str | None) -> int:
+def run_coverage(
+    root: Path, files: list[Path], command: str | None, test_filter: str | None = None
+) -> int:
     """Generate coverage reports for the languages present in `files`.
 
     Returns the custom command's status. A non-zero status means the caller
     must not read reports already on disk. Per-language runs return 0; a
     failed tool is reported and that language scores 0% when it wrote nothing.
+    Unreal C++ raises `unreal_coverage.CoverageBlocked` instead of scoring 0%.
     """
 
     root = root.resolve()
@@ -975,5 +993,5 @@ def run_coverage(root: Path, files: list[Path], command: str | None) -> int:
                 )
             return code
 
-        _cover_present(root, files)
+        _cover_present(root, files, test_filter)
         return 0

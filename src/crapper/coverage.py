@@ -1,4 +1,7 @@
-"""Load Cloverage, LCOV, JaCoCo, Go, and Swift coverage profiles.
+"""Load Cloverage, LCOV, Cobertura, JaCoCo, Go, and Swift coverage profiles.
+
+Cobertura (`*.cobertura.xml`, see `crapper.cobertura`) is read into the same
+line records as LCOV.
 
 Clojure prefers Cloverage's per-line form counts, then LCOV. Java uses JaCoCo
 instruction counters. Go uses statement profiles. LCOV scores a function by
@@ -921,10 +924,14 @@ def _merge_swift(root: Path) -> dict[str, SwiftFile]:
 
 
 def load_bundle(root: Path) -> CoverageBundle:
+    from crapper.cobertura import load_cobertura  # it reuses FileCoverage from here
+
     go_profile = _merge_go(root)
     jacoco = _merge_jacoco(root)
+    line_reports = _merge_lcov(root)
+    line_reports.update(load_cobertura(root))
     return CoverageBundle(
-        lcov=_merge_lcov(root),
+        lcov=line_reports,
         go_profile=go_profile or None,
         jacoco=jacoco or None,
         form_html=_merge_forms(root),
