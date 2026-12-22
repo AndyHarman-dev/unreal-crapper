@@ -266,6 +266,33 @@ class Definition:
     first_branch: bool  # taken from the first-branch parse (see the module docstring)
 
 
+@dataclass(frozen=True)
+class ParsedFile:
+    """One preprocessed and parsed C++ file.
+
+    `data` and `tree` are the parse of the rewritten text (same byte length
+    and line numbers as the original); `rewrites` are the macro spans the
+    rewriter recorded, each labeled (see `cpp_preprocess.Rewrite`). A span's
+    bytes are blank in `data`, so the macro's arguments are read from
+    `source`, which has the same length.
+    """
+
+    source: str
+    data: bytes
+    tree: object
+    rewrites: list
+    profile: str  # "unreal" or "generic": which macro rule set was applied
+
+
+def parse_file(source: str, path: str, project_root: str | None = None) -> ParsedFile:
+    """Preprocess and parse one file with its profile's rules. Prints nothing."""
+
+    context = _source(path, project_root)
+    pre = preprocess(source, context.rules)
+    data, tree = parse(pre.text, "cpp")
+    return ParsedFile(source, data, tree, pre.rewrites, context.rules.profile)
+
+
 def _source(path: str, project_root: str | None) -> _Source:
     file = absolute_path(path, project_root)
     is_unreal = unreal.is_unreal_source(file)
