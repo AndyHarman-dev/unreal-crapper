@@ -1,4 +1,6 @@
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -220,6 +222,39 @@ def test_python_executable_prefers_a_project_venv(tmp_path):
     binary.parent.mkdir(parents=True)
     binary.write_text("", encoding="utf-8")
     assert _python_executable(tmp_path) == str(binary)
+
+
+def test_python_executable_finds_a_windows_venv(tmp_path):
+    binary = tmp_path / ".venv" / "Scripts" / "python.exe"
+    binary.parent.mkdir(parents=True)
+    binary.write_text("", encoding="utf-8")
+    assert _python_executable(tmp_path) == str(binary)
+
+
+def test_python_executable_skips_a_python3_that_does_not_run(tmp_path, monkeypatch):
+    """The Windows Store alias for python3 is on PATH but only prints an install hint."""
+
+    paths = {"python3": "C:/WindowsApps/python3.exe", "python": "C:/Python313/python.exe"}
+    monkeypatch.setattr("crapper.runners.shutil.which", paths.get)
+    monkeypatch.setattr(
+        "crapper.runners._command_stdout",
+        lambda command, cwd=None: None if command[0] == paths["python3"] else "",
+    )
+    assert _python_executable(tmp_path) == paths["python"]
+
+
+def test_python_executable_falls_back_to_crappers_interpreter(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr("crapper.runners.shutil.which", lambda name: "C:/WindowsApps/" + name)
+    monkeypatch.setattr("crapper.runners._command_stdout", lambda command, cwd=None: None)
+    assert _python_executable(tmp_path) == sys.executable
+    assert "No working python3 or python" in capsys.readouterr().err
+
+
+def test_python_executable_runs_on_this_machine(tmp_path):
+    """No venv in tmp_path: the choice must be an interpreter that really starts."""
+
+    chosen = _python_executable(tmp_path)
+    assert subprocess.run([chosen, "-c", "import sys"]).returncode == 0
 
 
 def test_rust_kind_installs_llvm_cov_when_it_is_missing(monkeypatch):

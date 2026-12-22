@@ -335,12 +335,51 @@ def python_roots(root: Path, files: list[Path]) -> list[Path]:
     return sorted(found)
 
 
-def _python_executable(package: Path) -> str:
-    for relative in (".venv/bin/python", "venv/bin/python"):
+_VENV_PYTHONS = (
+    ".venv/bin/python",
+    "venv/bin/python",
+    ".venv/Scripts/python.exe",
+    "venv/Scripts/python.exe",
+)
+_PATH_PYTHONS = ("python3", "python")
+
+
+def _venv_python(package: Path) -> str | None:
+    for relative in _VENV_PYTHONS:
         candidate = package / relative
         if candidate.is_file():
             return str(candidate)
-    return "python3"
+    return None
+
+
+def _runs_python(executable: str) -> bool:
+    """False for the Windows Store alias, which only prints an install hint and exits non-zero."""
+
+    return _command_stdout([executable, "-c", "import sys"]) is not None
+
+
+def _python_on_path() -> str | None:
+    for name in _PATH_PYTHONS:
+        found = shutil.which(name)
+        if found and _runs_python(found):
+            return found
+    return None
+
+
+def _python_executable(package: Path) -> str:
+    """The project's venv, else a working python3 or python on PATH, else crapper's own."""
+
+    venv = _venv_python(package)
+    if venv is not None:
+        return venv
+    found = _python_on_path()
+    if found is not None:
+        return found
+    _warn(
+        f"No working python3 or python on PATH for {package}. "
+        f"Using the interpreter that runs crapper: {sys.executable}"
+    )
+    return sys.executable
 
 
 def uses_pytest(package: Path) -> bool:
