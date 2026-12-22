@@ -22,6 +22,7 @@ from crapper.discover import (
 from crapper.metrics import write_metrics
 from crapper.report import format_report
 from crapper.runners import run_coverage
+from crapper import vcs
 
 _SKIPPED_DIRS = ", ".join(sorted(SKIP_DIRS | TEST_DIRS))
 _TEST_PATTERNS = ", ".join(
@@ -217,6 +218,11 @@ def _changed_files(root: Path) -> list[Path]:
     `--root` can be a subdirectory. Deleted files are left out.
     """
 
+    if vcs.detect(root) == "p4":
+        try:
+            return vcs.p4_changed_files(root)
+        except vcs.P4Error as exc:
+            raise GitError(exc.code, str(exc)) from None
     top_result = _git(root, ["rev-parse", "--show-toplevel"])
     if top_result.returncode != 0:
         raise GitError(top_result.returncode, top_result.stderr.strip() or "git status failed")
@@ -353,5 +359,15 @@ def run(argv: list[str] | None = None) -> int:
     return _threshold_status(options, entries)
 
 
+def _tolerate_console_encoding() -> None:
+    """A Windows console is often cp1252. Replace what it cannot show instead of crashing."""
+
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(errors="replace")
+
+
 def main(argv: list[str] | None = None) -> None:
+    _tolerate_console_encoding()
     sys.exit(run(argv))
