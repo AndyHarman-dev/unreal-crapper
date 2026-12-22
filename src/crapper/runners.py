@@ -13,6 +13,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from crapper.concurrency import pip_lock, project_test_lock
 from crapper.discover import is_test_file, language_of
 
 _MAVEN = [
@@ -434,14 +435,17 @@ def python_coverage_commands(
 def _ensure_python_module(py: str, package: Path, module: str) -> bool:
     if run_shell([py, "-c", f"import {module}"], package) == 0:
         return True
-    _warn(
-        f"Installing {module} for Python coverage. "
-        "The project requirements are left unchanged."
-    )
-    code = run_shell(
-        [py, "-m", "pip", "install", "--disable-pip-version-check", module],
-        package,
-    )
+    with pip_lock(py):
+        if run_shell([py, "-c", f"import {module}"], package) == 0:
+            return True  # another run installed it while this one waited
+        _warn(
+            f"Installing {module} for Python coverage. "
+            "The project requirements are left unchanged."
+        )
+        code = run_shell(
+            [py, "-m", "pip", "install", "--disable-pip-version-check", module],
+            package,
+        )
     return code == 0
 
 
@@ -961,14 +965,15 @@ def run_coverage(root: Path, files: list[Path], command: str | None) -> int:
     """
 
     root = root.resolve()
-    if command:
-        code = run_shell(command, root)
-        if code != 0:
-            _warn(
-                f"Coverage command exited {code}. "
-                "Reports already on disk will not be read."
-            )
-        return code
+    with project_test_lock(root):
+        if command:
+            code = run_shell(command, root)
+            if code != 0:
+                _warn(
+                    f"Coverage command exited {code}. "
+                    "Reports already on disk will not be read."
+                )
+            return code
 
-    _cover_present(root, files)
-    return 0
+        _cover_present(root, files)
+        return 0

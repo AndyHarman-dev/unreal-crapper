@@ -1,17 +1,44 @@
 #!/bin/sh
 # Run the CRAP tool, creating a local virtualenv on first use.
+# Several agents may start at once: the first installs while the others wait
+# for the .venv.lock directory, then run.
 ROOT=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
-PY="$ROOT/.venv/bin/python"
-# Git Bash and other Windows shells: the virtualenv keeps python in Scripts/.
-[ -x "$PY" ] || [ ! -x "$ROOT/.venv/Scripts/python.exe" ] || PY="$ROOT/.venv/Scripts/python.exe"
 STAMP="$ROOT/.venv/.installed"
-if [ -f "$STAMP" ]; then
-  exec "$PY" -m crapper "$@"
+LOCK="$ROOT/.venv.lock"
+python_path() {
+  # Git Bash and other Windows shells: the virtualenv keeps python in Scripts/.
+  if [ -x "$ROOT/.venv/Scripts/python.exe" ] && [ ! -x "$ROOT/.venv/bin/python" ]; then
+    echo "$ROOT/.venv/Scripts/python.exe"
+  else
+    echo "$ROOT/.venv/bin/python"
+  fi
+}
+if [ ! -f "$STAMP" ]; then
+  waited=0
+  held=0
+  while [ ! -f "$STAMP" ]; do
+    if mkdir "$LOCK" 2>/dev/null; then held=1; break; fi
+    [ "$waited" -eq 0 ] && echo "crapper: waiting for another run to finish installing .venv" >&2
+    if [ "$waited" -ge 300 ]; then
+      echo "crapper: $LOCK has been held for 5 minutes. If no install is running, delete it and rerun." >&2
+      exit 1
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+  if [ "$held" -eq 1 ]; then
+    trap 'rmdir "$LOCK" 2>/dev/null' EXIT INT TERM
+    if [ ! -f "$STAMP" ]; then
+      PY=$(python_path)
+      if [ ! -x "$PY" ]; then
+        python3 -m venv "$ROOT/.venv" || python -m venv "$ROOT/.venv"
+        PY=$(python_path)
+      fi
+      "$PY" -m pip install -e "$ROOT" || exit 1
+      touch "$STAMP"
+    fi
+    rmdir "$LOCK"
+    trap - EXIT INT TERM
+  fi
 fi
-if [ ! -x "$PY" ]; then
-  python3 -m venv "$ROOT/.venv" || python -m venv "$ROOT/.venv"
-  [ -x "$PY" ] || PY="$ROOT/.venv/Scripts/python.exe"
-fi
-"$PY" -m pip install -e "$ROOT" || exit 1
-touch "$STAMP"
-exec "$PY" -m crapper "$@"
+exec "$(python_path)" -m crapper "$@"

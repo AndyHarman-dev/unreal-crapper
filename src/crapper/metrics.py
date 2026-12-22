@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+from crapper.concurrency import write_text_atomic
 from crapper.model import Entry
 
 
@@ -54,6 +55,5 @@ def render_edn(entries: list[Entry]) -> str:
 
 def write_metrics(entries: list[Entry], root: Path) -> Path:
     path = metrics_path(root)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(render_edn(entries), encoding="utf-8")
+    write_text_atomic(path, render_edn(entries))
     return path
