@@ -23,9 +23,11 @@ in an out-of-line definition, joined with `.`: `Game.AFooActor`.
 from __future__ import annotations
 
 import sys
+from functools import lru_cache
+from pathlib import Path
 
-from crapper import unreal
-from crapper.languages.cpp_preprocess import GENERIC, UNREAL, Rules, preprocess
+from crapper import ubconfig, unreal
+from crapper.languages.cpp_preprocess import Rules, preprocess, rules_for
 from crapper.languages.treesitter import (
     absolute_path,
     complexity,
@@ -198,23 +200,39 @@ def _path_module(path: str, source_root: str | None) -> str:
     return relative.rsplit(".", 1)[0].replace("/", ".")
 
 
-def _has_error(node) -> bool:
+def _first_error_line(node) -> int | None:
+    """1-based line of the first ERROR or MISSING node under `node`, or None."""
+
     stack = [node]
     while stack:
         current = stack.pop()
         if current.type == "ERROR" or current.is_missing:
-            return True
+            return current.start_point[0] + 1
         if current.has_error:
-            stack.extend(current.children)
-    return False
+            stack.extend(reversed(current.children))
+    return None
+
+
+_MACRO_HINT = (
+    "If a project macro causes it, list the macro under [macros] in "
+    ".ubmode/unreal.toml (erase, stub, keep or rewrite)."
+)
 
 
 def _warn_parse_errors(path: str, functions: list[str]) -> None:
     shown = ", ".join(functions[:3])
     more = f" and {len(functions) - 3} more" if len(functions) > 3 else ""
     print(
-        f"{path}: C++ parse error inside {shown}{more}; complexity may be off.",
+        f"{path}: C++ parse error inside {shown}{more}; complexity may be off. {_MACRO_HINT}",
         file=sys.stderr,
+    )
+
+
+@lru_cache(maxsize=64)
+def _rules(profile: str, config: Path | None) -> Rules:
+    macros = ubconfig.load_macros(config)
+    return rules_for(
+        profile, erase=macros.erase, stub=macros.stub, rewrite=macros.rewrite, keep=macros.keep
     )
 
 
@@ -225,7 +243,7 @@ def functions_in_source(
         return []
     file = absolute_path(path, project_root)
     is_unreal = unreal.is_unreal_source(file)
-    rules = UNREAL if is_unreal else GENERIC
+    rules = _rules("unreal" if is_unreal else "generic", ubconfig.config_for(file))
     module = (unreal.module_of(file) if is_unreal else None) or _path_module(path, project_root)
     data, tree = parse(preprocess(source, rules).text, "cpp")
     skip = _skipper(data, rules)
@@ -250,8 +268,9 @@ def _collect(data, node, module, path, skip, found, broken) -> None:
         return
     qualifiers, name = split
     namespace = ".".join([module, *_enclosing_scopes(data, node), *qualifiers])
-    if _has_error(node):
-        broken.append(name)
+    error_line = _first_error_line(node)
+    if error_line is not None:
+        broken.append(f"{name} (line {error_line})")
     found.append(
         Function(
             name=name,

@@ -225,3 +225,44 @@ def test_cpp_rows_reach_the_snapshot_and_read_lcov(tmp_path):
     text = (tmp_path / ".metrics" / "crap.edn").read_text(encoding="utf-8")
     assert ':namespace "Game"' in text and ':name "Open"' in text
     assert ":coverage 100.0" in text
+
+
+def test_on_scope_exit_parses_and_its_block_counts_in_the_function(tmp_path, capsys):
+    module = _unreal_module(tmp_path)
+    _write(
+        module,
+        "Private/Task.cpp",
+        "void UTask::Activate()\n{\n    bool bOk = false;\n    ON_SCOPE_EXIT\n    {\n"
+        "        if (!bOk) { EndTask(); }\n    };\n    bOk = Run();\n}\n",
+    )
+    found = _read(tmp_path, "Source/Game/Private/Task.cpp")
+    assert found["Activate"].complexity == 2
+    assert "parse error" not in capsys.readouterr().err
+
+
+DIAG = (
+    '#define MY_DIAG TEXT("[Diag] ")\n'
+    "void USave::Capture()\n{\n"
+    '    UE_LOG(LogSave, Warning, MY_DIAG TEXT("refused: "\n'
+    '        "not ready %s"), *Name);\n'
+    "    if (bReady) { Write(); }\n}\n"
+)
+
+
+def test_a_project_macro_listed_in_the_config_stops_the_parse_error(tmp_path, capsys):
+    from crapper.ubconfig import find_config, load_macros
+
+    module = _unreal_module(tmp_path)
+    _write(module, "Private/Save.cpp", DIAG)
+    find_config.cache_clear()
+    load_macros.cache_clear()
+    _read(tmp_path, "Source/Game/Private/Save.cpp")
+    warning = capsys.readouterr().err
+    assert "parse error inside Capture (line 4)" in warning
+    assert ".ubmode/unreal.toml" in warning
+
+    _write(tmp_path, ".ubmode/unreal.toml", '[macros]\nerase = ["MY_DIAG"]\n')
+    find_config.cache_clear()
+    found = _read(tmp_path, "Source/Game/Private/Save.cpp")
+    assert "parse error" not in capsys.readouterr().err
+    assert found["Capture"].complexity == 2

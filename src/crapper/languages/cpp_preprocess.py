@@ -12,6 +12,8 @@ tree-sitter-cpp does not expand macros, and Unreal code is full of them:
              `END_DEFINE_SPEC(Name)` becomes `};`
 - directive  `#include "X.generated.h"` and
              `#include UE_INLINE_GENERATED_CPP_BY_NAME(X)` become spaces
+- rewrite    the name `NAME` becomes given text no longer than it:
+             `ON_SCOPE_EXIT {...};` becomes `auto _=[&]() {...};`
 
 Every rewrite keeps the UTF-8 byte length and every `\\n` and `\\r`, so a line
 number or byte span in the rewritten text points at the same place in the
@@ -21,7 +23,9 @@ close is left as written.
 
 Two rule sets ship: `GENERIC` (export macros only, for any C++ project) and
 `UNREAL` (generic plus the engine's own macros). A project adds its own
-macro names through `rules_for(profile, erase=[...], stub=[...])`.
+macro names, or switches a built-in rule off, through
+`rules_for(profile, erase=[...], stub=[...], rewrite={...}, keep=[...])`;
+crapper fills those from the project's `.ubmode/unreal.toml` (see `ubconfig`).
 """
 
 from __future__ import annotations
@@ -142,6 +146,11 @@ _UNREAL_STATEMENT_PATTERNS = (
 # so `TEXT("a") TEXT("b")` concatenates the way the compiler sees it.
 _UNREAL_UNWRAP_CALLS = frozenset({"TEXT", "UTF8TEXT", "UTF16TEXT", "WIDETEXT"})
 
+# Name rewrites. `ON_SCOPE_EXIT { ... };` (Misc/ScopeExit.h) runs its block
+# when the scope ends. As a lambda declaration it parses, and its decisions
+# count toward the enclosing function, whose scope it runs in.
+_UNREAL_REWRITES = {"ON_SCOPE_EXIT": "auto _=[&]()"}
+
 _SPEC_BEGIN = "BEGIN_DEFINE_SPEC"
 _SPEC_END = "END_DEFINE_SPEC"
 _SLATE_BEGIN = frozenset({"SLATE_BEGIN_ARGS", "SLATE_USER_ARGS"})
@@ -173,25 +182,42 @@ class Rules:
     unwrap_calls: frozenset[str] = frozenset()
     engine_forms: bool = False
     generated_includes: bool = False
+    # Never rewritten, whatever another rule says.
+    keep: frozenset[str] = frozenset()
+    # NAME -> UTF-8 replacement for the name alone, never longer than NAME.
+    rewrites: dict[str, bytes] = field(default_factory=dict, hash=False)
 
     def call_action(self, name: str) -> str | None:
+        """Exact names, which a project can add, come before the built-in patterns."""
+
+        if name in self.keep:
+            return None
         if self.engine_forms and name in _ENGINE_FORMS:
             return _ENGINE_FORMS[name]
         if name in self.unwrap_calls:
             return "unwrap"
-        if _named(name, self.stub_calls, self.stub_patterns):
+        if name in self.stub_calls:
             return "stub"
         if name in self.erase_calls:
             return "erase"
+        if any(pattern.fullmatch(name) for pattern in self.stub_patterns):
+            return "stub"
         return None
 
     def is_statement(self, name: str) -> bool:
-        return _named(name, self.statement_calls, self.statement_patterns)
+        return name not in self.keep and _named(name, self.statement_calls, self.statement_patterns)
 
     def word_action(self, name: str) -> str | None:
+        if name in self.keep:
+            return None
         if _EXPORT.fullmatch(name) or _named(name, self.erase_words, self.erase_word_patterns):
             return "erase"
         return None
+
+    def word_rewrite(self, name: str) -> bytes | None:
+        if name in self.keep:
+            return None
+        return self.rewrites.get(name)
 
 
 def _named(name: str, names: frozenset[str], patterns: tuple[re.Pattern, ...]) -> bool:
@@ -215,25 +241,47 @@ class Preprocessed:
     rewrites: list[Rewrite] = field(default_factory=list)
 
 
+def _rewrite_table(rewrite) -> dict[str, bytes]:
+    """`{NAME: replacement}` or `(NAME, replacement)` pairs, checked to fit in NAME."""
+
+    pairs = rewrite.items() if isinstance(rewrite, dict) else rewrite
+    table: dict[str, bytes] = {}
+    for name, replacement in pairs:
+        encoded = replacement.encode("utf-8")
+        if len(encoded) > len(name.encode("utf-8")) or _KEEP.intersection(encoded):
+            raise ValueError(
+                f"rewrite for {name} must be one line no longer than the name: {replacement!r}"
+            )
+        table[name] = encoded
+    return table
+
+
 def rules_for(
     profile: str,
     erase: list[str] | tuple[str, ...] = (),
     stub: list[str] | tuple[str, ...] = (),
+    rewrite=(),
+    keep: list[str] | tuple[str, ...] = (),
 ) -> Rules:
     """The rule set for `generic` or `unreal`, plus a project's own macro names.
 
     A name in `erase` is erased as a call when parentheses follow it and as a
-    word otherwise. A name in `stub` becomes an empty declaration.
+    word otherwise. A name in `stub` becomes an empty declaration. `rewrite`
+    maps a name to replacement text for the name alone, no longer than it. A
+    name in `keep` is never rewritten, which switches a built-in rule off.
     """
 
     extra_erase = frozenset(erase)
     extra_stub = frozenset(stub)
+    extra_rewrite = _rewrite_table(rewrite)
     if profile == "generic":
         return Rules(
             profile="generic",
             erase_calls=extra_erase,
             erase_words=extra_erase,
             stub_calls=extra_stub,
+            keep=frozenset(keep),
+            rewrites=extra_rewrite,
         )
     if profile == "unreal":
         return Rules(
@@ -248,6 +296,8 @@ def rules_for(
             unwrap_calls=_UNREAL_UNWRAP_CALLS,
             engine_forms=True,
             generated_includes=True,
+            keep=frozenset(keep),
+            rewrites={**_rewrite_table(_UNREAL_REWRITES), **extra_rewrite},
         )
     raise ValueError(f"unknown preprocess profile {profile!r}; expected 'generic' or 'unreal'")
 
@@ -538,6 +588,10 @@ class _Rewriter:
             self.mark(0x22)
             return _skip_raw(data, end)
         name = data[start:end].decode("utf-8", errors="replace")
+        replacement = self.rules.word_rewrite(name)
+        if replacement is not None:
+            self.rewrite(name, start, end, replacement)
+            return end
         close_at = self.macro_call(name, start, end)
         if close_at is not None:
             return close_at
@@ -546,6 +600,14 @@ class _Rewriter:
             return end
         self.mark(0x61, name)
         return end
+
+    def rewrite(self, name: str, start: int, end: int, replacement: bytes) -> None:
+        """Replace the name alone; the last character written is the token the compiler sees."""
+
+        self.record(name, "rewrite", start, end, replacement)
+        tail = replacement.rstrip()
+        if tail:
+            self.mark(tail[-1])
 
     def macro_call(self, name: str, start: int, end: int) -> int | None:
         """Rewrite `name(...)` when the rules name it. The end of the call, or None."""

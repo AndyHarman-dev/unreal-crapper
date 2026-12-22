@@ -325,3 +325,76 @@ def test_line_numbers_stay_correct_deep_in_a_large_file():
     result = preprocess(source, UNREAL)
     late = [r for r in result.rewrites if r.name == "UPROPERTY"]
     assert late and late[0].line == 2001
+
+
+SCOPE_EXIT = """void F(bool bA)
+{
+    ON_SCOPE_EXIT
+    {
+        if (bA) { Reset(); }
+    };
+    ON_SCOPE_EXIT { Done(); };
+}
+"""
+
+
+def test_on_scope_exit_becomes_a_lambda_that_parses():
+    out = preprocess(SCOPE_EXIT, UNREAL)
+    _same_shape(SCOPE_EXIT, out.text)
+    assert _errors(SCOPE_EXIT) > 0
+    assert _errors(out.text) == 0
+    assert "auto _=[&]()" in out.text
+    assert [(r.name, r.action, r.line) for r in out.rewrites] == [
+        ("ON_SCOPE_EXIT", "rewrite", 3),
+        ("ON_SCOPE_EXIT", "rewrite", 7),
+    ]
+
+
+def test_generic_rules_do_not_know_unreal_scope_guards():
+    assert preprocess(SCOPE_EXIT, GENERIC).text == SCOPE_EXIT
+
+
+def test_a_project_rewrite_replaces_the_name_and_keeps_the_rest():
+    source = "void F()\n{\n    MY_GUARD { Done(); };\n}\n"
+    # A short name cannot hold `auto _=[&]()`; a bare lambda statement fits.
+    rules = rules_for("generic", rewrite={"MY_GUARD": "[&]()"})
+    out = preprocess(source, rules)
+    _same_shape(source, out.text)
+    assert "[&]()    { Done(); };" in out.text
+    assert _errors(out.text) == 0
+
+
+def test_a_rewrite_longer_than_the_name_is_rejected():
+    try:
+        rules_for("unreal", rewrite={"GUARD": "auto _=[&]()"})
+    except ValueError as exc:
+        assert "GUARD" in str(exc)
+    else:
+        raise AssertionError("a replacement longer than the name must be rejected")
+
+
+def test_keep_switches_a_built_in_rule_off():
+    source = "UPROPERTY(EditAnywhere)\nfloat Speed;\nON_SCOPE_EXIT { };\n"
+    out = preprocess(source, rules_for("unreal", keep=["UPROPERTY", "ON_SCOPE_EXIT"]))
+    assert out.text == source
+    assert out.rewrites == []
+
+
+def test_a_project_name_beats_a_built_in_pattern():
+    """DECLARE_* is a built-in stub pattern; a project that erases one of them wins."""
+
+    source = "DECLARE_THING(X)\nint A;\n"
+    out = preprocess(source, rules_for("unreal", erase=["DECLARE_THING"]))
+    assert [(r.name, r.action) for r in out.rewrites] == [("DECLARE_THING", "erase")]
+    assert ";" not in out.text.splitlines()[0]
+
+
+def test_a_string_prefix_macro_is_erased_when_the_project_names_it():
+    source = (
+        'void F()\n{\n    UE_LOG(LogX, Warning,\n        MY_DIAG TEXT("a "\n'
+        '                "b %s"), *Name);\n}\n'
+    )
+    assert _errors(preprocess(source, UNREAL).text) > 0
+    out = preprocess(source, rules_for("unreal", erase=["MY_DIAG"]))
+    _same_shape(source, out.text)
+    assert _errors(out.text) == 0

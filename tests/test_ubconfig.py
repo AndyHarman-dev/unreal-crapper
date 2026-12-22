@@ -1,0 +1,82 @@
+from pathlib import Path
+
+import pytest
+
+from crapper.cli import run
+from crapper.ubconfig import ConfigError, MacroConfig, config_for, find_config, load_macros
+
+
+def _config(root: Path, text: str) -> Path:
+    path = root / ".ubmode" / "unreal.toml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    find_config.cache_clear()
+    load_macros.cache_clear()
+    return path
+
+
+def test_every_macro_setting_is_read(tmp_path):
+    path = _config(
+        tmp_path,
+        """
+[project]
+uproject = "Game.uproject"
+
+[macros]
+erase = ["MY_DIAG"]
+stub = ["MY_DECLARE"]
+keep = ["check"]
+
+[macros.rewrite]
+MY_SCOPE_GUARD = "auto _=[&]()"
+""",
+    )
+    assert load_macros(path) == MacroConfig(
+        erase=("MY_DIAG",),
+        stub=("MY_DECLARE",),
+        keep=("check",),
+        rewrite=(("MY_SCOPE_GUARD", "auto _=[&]()"),),
+    )
+
+
+def test_no_file_and_no_macros_table_mean_no_project_macros(tmp_path):
+    assert load_macros(None) == MacroConfig()
+    assert load_macros(_config(tmp_path, '[project]\nuproject = "Game.uproject"\n')) == MacroConfig()
+
+
+def test_the_nearest_config_above_a_file_applies(tmp_path):
+    outer = _config(tmp_path, "[macros]\nerase = []\n")
+    inner = _config(tmp_path / "Plugins" / "Lib", "[macros]\nerase = []\n")
+    source = tmp_path / "Plugins" / "Lib" / "Source" / "Lib" / "A.cpp"
+    source.parent.mkdir(parents=True)
+    source.write_text("", encoding="utf-8")
+    assert config_for(source) == inner
+    assert config_for(tmp_path / "Source" / "Game" / "B.cpp") == outer
+
+
+@pytest.mark.parametrize(
+    "text, message",
+    [
+        ("[macros]\nerase = [\n", "unreal.toml"),
+        ("[macros]\nerse = []\n", "unknown [macros] key erse"),
+        ("[macros]\nerase = \"MY_DIAG\"\n", "macros.erase must be a list"),
+        ("[macros]\nerase = [\"MY-DIAG\"]\n", "'MY-DIAG' is not a macro name"),
+        ("[macros.rewrite]\nGUARD = \"auto _=[&]()\"\n", "is 12 bytes but GUARD is 5"),
+        ("[macros.rewrite]\nGUARD = 1\n", "must be one line of text"),
+        ("[macros]\nerase = [\"A\"]\nkeep = [\"A\"]\n", "A is in both macros.erase and macros.keep"),
+    ],
+)
+def test_a_wrong_setting_is_an_error_that_names_the_file(tmp_path, text, message):
+    path = _config(tmp_path, text)
+    with pytest.raises(ConfigError) as caught:
+        load_macros(path)
+    assert str(path) in str(caught.value)
+    assert message in str(caught.value)
+
+
+def test_crapper_stops_before_any_work_on_a_bad_config(tmp_path, capsys):
+    _config(tmp_path, "[macros]\nerse = []\n")
+    (tmp_path / "main.cpp").write_text("int main() { return 0; }\n", encoding="utf-8")
+    assert run(["--root", str(tmp_path), "--no-coverage"]) == 1
+    assert "unknown [macros] key erse" in capsys.readouterr().err
+    assert not (tmp_path / ".metrics").exists()

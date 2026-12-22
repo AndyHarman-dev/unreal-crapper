@@ -22,7 +22,7 @@ from crapper.discover import (
 from crapper.metrics import write_metrics
 from crapper.report import format_report
 from crapper.runners import run_coverage
-from crapper import vcs
+from crapper import ubconfig, vcs
 
 _SKIPPED_DIRS = ", ".join(sorted(SKIP_DIRS | TEST_DIRS))
 _TEST_PATTERNS = ", ".join(
@@ -49,7 +49,9 @@ TypeScript and JavaScript (.ts .tsx .mts .cts .js .jsx .mjs .cjs),
 Rust (.rs), Python (.py), Swift (.swift),
 C++ (.cpp .cc .cxx .h .hh .hpp .hxx .inl; Unreal Engine macros understood).
 C++ coverage is read from LCOV that --coverage-command writes under
-target/coverage/.
+target/coverage/. A project's own macros go under [macros] in the nearest
+.ubmode/unreal.toml: erase, stub, keep (never rewrite) and rewrite
+(NAME = "replacement no longer than NAME").
 
 Options:
   -h, --help                    Print this help and exit.
@@ -356,6 +358,11 @@ def run(argv: list[str] | None = None) -> int:
     if not files:
         print("No source files to analyze.")
         return 0
+    try:
+        ubconfig.check_files([file for file in files if language_of(file) == "cpp"])
+    except ubconfig.ConfigError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
 
     entries = analyze_files(files, root, _coverage_bundle(options, root, files))
     metrics = write_metrics(entries, root)
