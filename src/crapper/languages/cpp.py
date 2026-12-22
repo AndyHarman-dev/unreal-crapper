@@ -18,11 +18,18 @@ flow, so nothing inside their parentheses counts.
 Namespace: the Unreal module (nearest `*.Build.cs`), else the file's path,
 then the C++ namespaces and classes around the function and the class named
 in an out-of-line definition, joined with `.`: `Game.AFooActor`.
+
+`#if` fallback: when a function does not parse with every `#if` branch in
+place (a branch holds half a statement), the file is parsed again with one
+branch of each group kept (`cpp_branches`). A function that parsed the first
+time keeps that score; a broken one takes its first-branch score when that one
+is clean. Both cases are reported on stderr.
 """
 
 from __future__ import annotations
 
 import sys
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
@@ -221,9 +228,8 @@ _MACRO_HINT = (
 
 def _warn_parse_errors(path: str, functions: list[str]) -> None:
     shown = ", ".join(functions[:3])
-    more = f" and {len(functions) - 3} more" if len(functions) > 3 else ""
     print(
-        f"{path}: C++ parse error inside {shown}{more}; complexity may be off. {_MACRO_HINT}",
+        f"{path}: C++ parse error inside {shown}{_more(functions)}; complexity may be off. {_MACRO_HINT}",
         file=sys.stderr,
     )
 
@@ -236,51 +242,121 @@ def _rules(profile: str, config: Path | None) -> Rules:
     )
 
 
+@dataclass(frozen=True)
+class _Source:
+    path: str
+    module: str
+    rules: Rules
+
+
+@dataclass(frozen=True)
+class _Scored:
+    function: Function
+    error_line: int | None  # first parse error inside the function, or None
+
+
+def _source(path: str, project_root: str | None) -> _Source:
+    file = absolute_path(path, project_root)
+    is_unreal = unreal.is_unreal_source(file)
+    rules = _rules("unreal" if is_unreal else "generic", ubconfig.config_for(file))
+    module = (unreal.module_of(file) if is_unreal else None) or _path_module(path, project_root)
+    return _Source(path, module, rules)
+
+
 def functions_in_source(
     source: str, path: str, project_root: str | None = None
 ) -> list[Function]:
     if unreal.has_generated_banner(source):
         return []
-    file = absolute_path(path, project_root)
-    is_unreal = unreal.is_unreal_source(file)
-    rules = _rules("unreal" if is_unreal else "generic", ubconfig.config_for(file))
-    module = (unreal.module_of(file) if is_unreal else None) or _path_module(path, project_root)
-    data, tree = parse(preprocess(source, rules).text, "cpp")
-    skip = _skipper(data, rules)
-    found: list[Function] = []
-    broken: list[str] = []
+    context = _source(path, project_root)
+    every_branch = _score(source, context, first_branch=False)
+    if all(scored.error_line is None for scored in every_branch):
+        return [scored.function for scored in every_branch]
+    merged = _merge(every_branch, _score(source, context, first_branch=True))
+    _report(path, every_branch, merged)
+    return [scored.function for scored in merged]
+
+
+def _score(source: str, context: _Source, first_branch: bool) -> list[_Scored]:
+    data, tree = parse(preprocess(source, context.rules, first_branch).text, "cpp")
+    skip = _skipper(data, context.rules)
+    found: list[_Scored] = []
     stack = [tree.root_node]
     while stack:
         node = stack.pop()
         if node.type == "function_definition" and not _inside_executable(node):
-            _collect(data, node, module, path, skip, found, broken)
+            scored = _scored(data, node, context, skip)
+            if scored is not None:
+                found.append(scored)
         stack.extend(reversed(node.children))
-    if broken:
-        _warn_parse_errors(path, broken)
     return found
 
 
-def _collect(data, node, module, path, skip, found, broken) -> None:
+def _scored(data: bytes, node, context: _Source, skip) -> _Scored | None:
     if node.child_by_field_name("body") is None:
-        return  # = default, = delete
+        return None  # = default, = delete
     split = _definition_name(data, node)
     if split is None:
-        return
+        return None
     qualifiers, name = split
-    namespace = ".".join([module, *_enclosing_scopes(data, node), *qualifiers])
-    error_line = _first_error_line(node)
-    if error_line is not None:
-        broken.append(f"{name} (line {error_line})")
-    found.append(
-        Function(
-            name=name,
-            namespace=namespace,
-            complexity=complexity(node, _is_decision, skip),
-            start_line=start_line(node),
-            end_line=end_line(node),
-            path=path,
-            language="cpp",
-            start_byte=node.start_byte,
-            end_byte=node.end_byte,
-        )
+    function = Function(
+        name=name,
+        namespace=".".join([context.module, *_enclosing_scopes(data, node), *qualifiers]),
+        complexity=complexity(node, _is_decision, skip),
+        start_line=start_line(node),
+        end_line=end_line(node),
+        path=context.path,
+        language="cpp",
+        start_byte=node.start_byte,
+        end_byte=node.end_byte,
     )
+    return _Scored(function, _first_error_line(node))
+
+
+def _overlap(a: Function, b: Function) -> bool:
+    return a.start_byte < b.end_byte and b.start_byte < a.end_byte
+
+
+def _take_twin(pool: list[_Scored], function: Function) -> _Scored | None:
+    """Remove and return the pool's entry for the same function: same name, overlapping span."""
+
+    for index, candidate in enumerate(pool):
+        if candidate.function.name == function.name and _overlap(candidate.function, function):
+            return pool.pop(index)
+    return None
+
+
+def _merge(every_branch: list[_Scored], first_branch: list[_Scored]) -> list[_Scored]:
+    """Clean scores from the full parse; a broken function takes a clean first-branch twin.
+
+    Functions only the first-branch parse finds, overlapping nothing kept, are added.
+    """
+
+    pool = list(first_branch)
+    merged: list[_Scored] = []
+    for scored in every_branch:
+        twin = _take_twin(pool, scored.function)
+        better = scored.error_line is not None and twin is not None and twin.error_line is None
+        merged.append(twin if better else scored)
+    merged.extend(
+        extra for extra in pool if not any(_overlap(extra.function, kept.function) for kept in merged)
+    )
+    return merged
+
+
+def _report(path: str, every_branch: list[_Scored], merged: list[_Scored]) -> None:
+    original = {id(scored) for scored in every_branch}
+    fallback = [s.function.name for s in merged if id(s) not in original]
+    broken = [f"{s.function.name} (line {s.error_line})" for s in merged if s.error_line is not None]
+    if fallback:
+        print(
+            f"{path}: scored {', '.join(fallback[:3])}{_more(fallback)} with the first branch of "
+            "each #if; decisions in the other branches are not counted.",
+            file=sys.stderr,
+        )
+    if broken:
+        _warn_parse_errors(path, broken)
+
+
+def _more(names: list[str]) -> str:
+    return f" and {len(names) - 3} more" if len(names) > 3 else ""

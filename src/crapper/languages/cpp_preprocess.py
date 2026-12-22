@@ -34,6 +34,8 @@ import bisect
 import re
 from dataclasses import dataclass, field
 
+from crapper.languages.cpp_branches import Conditional, blanked_spans, conditional_at
+
 _IDENT_START = frozenset(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_")
 _IDENT_PART = _IDENT_START | frozenset(b"0123456789")
 _DIGITS = frozenset(b"0123456789")
@@ -540,11 +542,13 @@ def _opens_call(data: bytes, i: int) -> bool:
 
 
 class _Rewriter:
-    def __init__(self, data: bytes, rules: Rules):
+    def __init__(self, data: bytes, rules: Rules, first_branch: bool = False):
         self.data = data
         self.rules = rules
+        self.first_branch = first_branch
         self.buffer = bytearray(data)
         self.rewrites: list[Rewrite] = []
+        self.conditionals: list[Conditional] = []
         self._newlines = [i for i, b in enumerate(data) if b == 0x0A]
         # The last significant token the compiler would see. Comments,
         # directives and erased macros are not tokens.
@@ -573,6 +577,9 @@ class _Rewriter:
 
     def directive(self, start: int) -> int:
         end = _directive_end(self.data, start)
+        conditional = conditional_at(self.data, start, end)
+        if conditional is not None:
+            self.conditionals.append(conditional)
         if self.rules.generated_includes:
             line = self.data[start:end]
             if _INLINE_GENERATED.match(line):
@@ -717,8 +724,18 @@ class _Rewriter:
                 continue
             line_start = False
             i = self.token(i, c)
+        if self.first_branch:
+            self.keep_first_branches()
         text = bytes(self.buffer).decode("utf-8", errors="replace")
         return Preprocessed(text=text, rewrites=self.rewrites)
+
+    def keep_first_branches(self) -> None:
+        """Blank conditional directives and the branches `cpp_branches` drops."""
+
+        spans = blanked_spans(self.conditionals, len(self.data))
+        for start, end in spans:
+            _overwrite(self.buffer, start, end)
+        self.rewrites = [r for r in self.rewrites if not _inside_any(r.start_byte, spans)]
 
     def token(self, i: int, c: int) -> int:
         """Step over the comment, literal, number, identifier or punctuator at `i`."""
@@ -740,7 +757,15 @@ class _Rewriter:
         return i + 1
 
 
-def preprocess(source: str, rules: Rules = UNREAL) -> Preprocessed:
-    """Rewrite the macros `rules` names. Byte length and newlines are kept."""
+def _inside_any(byte: int, spans: list[tuple[int, int]]) -> bool:
+    return any(start <= byte < end for start, end in spans)
 
-    return _Rewriter(source.encode("utf-8"), rules).run()
+
+def preprocess(source: str, rules: Rules = UNREAL, first_branch: bool = False) -> Preprocessed:
+    """Rewrite the macros `rules` names. Byte length and newlines are kept.
+
+    With `first_branch`, only one branch of each `#if` group is kept (see
+    `cpp_branches`); the parse fallback for files that fail with all branches.
+    """
+
+    return _Rewriter(source.encode("utf-8"), rules, first_branch).run()
