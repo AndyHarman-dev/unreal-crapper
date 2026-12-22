@@ -222,31 +222,33 @@ def _changed_files(root: Path) -> list[Path]:
     """
 
     if vcs.detect(root) == "p4":
-        try:
-            return vcs.p4_changed_files(root)
-        except vcs.P4Error as exc:
-            raise GitError(exc.code, str(exc)) from None
-    top_result = _git(root, ["rev-parse", "--show-toplevel"])
-    if top_result.returncode != 0:
-        raise GitError(top_result.returncode, top_result.stderr.strip() or "git status failed")
-    status = _git(
-        root,
-        [
-            "status",
-            "--porcelain",
-            "-z",
-            "--no-renames",
-            "--untracked-files=all",
-            "--",
-            ".",
-        ],
-    )
-    if status.returncode != 0:
-        raise GitError(status.returncode, status.stderr.strip() or "git status failed")
-    top = Path(top_result.stdout.strip())
+        return _p4_changed_files(root)
+    return _git_changed_files(root)
+
+
+def _p4_changed_files(root: Path) -> list[Path]:
+    try:
+        return vcs.p4_changed_files(root)
+    except vcs.P4Error as exc:
+        raise GitError(exc.code, str(exc)) from None
+
+
+def _git_output(root: Path, args: list[str]) -> str:
+    result = _git(root, args)
+    if result.returncode != 0:
+        raise GitError(result.returncode, result.stderr.strip() or "git status failed")
+    return result.stdout
+
+
+_GIT_STATUS = ["status", "--porcelain", "-z", "--no-renames", "--untracked-files=all", "--", "."]
+
+
+def _git_changed_files(root: Path) -> list[Path]:
+    top = Path(_git_output(root, ["rev-parse", "--show-toplevel"]).strip())
+    status = _git_output(root, _GIT_STATUS)
     limit = root.resolve()
     found: list[Path] = []
-    for entry in status.stdout.split("\0"):
+    for entry in status.split("\0"):
         if len(entry) < 4:
             continue
         path = (top / entry[3:]).resolve()

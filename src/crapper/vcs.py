@@ -146,35 +146,46 @@ def _p4_environment(root: Path) -> dict[str, str]:
     return environment
 
 
+def _filespec(resolved: Path) -> str:
+    return re.sub("[#@*%]", lambda m: _P4_WILDCARDS[m.group()], str(resolved / "..."))
+
+
+def _opened_records(resolved: Path, run: Runner) -> str:
+    """`p4 fstat` output for the files opened under `resolved`. Empty when none are."""
+
+    command = ["p4", "-C", "utf8", "-ztag", "fstat", "-Ro", "-T", "clientFile,action", _filespec(resolved)]
+    try:
+        code, stdout, stderr = run(command, resolved, _p4_environment(resolved))
+    except FileNotFoundError:
+        raise P4Error(127, "p4 was not found on PATH") from None
+    if code == 0:
+        return stdout
+    if _EMPTY_OUTPUT in stderr.lower():
+        return ""
+    raise P4Error(code, stderr.strip() or "p4 fstat failed")
+
+
+def _local_file(record: dict[str, str], resolved: Path) -> Path | None:
+    """The record's file on disk, or None for a deletion or a record without one."""
+
+    if record.get("action") in _DROPPED_ACTIONS:
+        return None
+    client = record.get("clientFile")
+    if not client:
+        return None
+    path = Path(client).resolve()
+    if path.is_file() and path.is_relative_to(resolved):
+        return path
+    # A record the local disk does not back: an out-of-sync client, a stale
+    # path, or a charset mismatch. Say so instead of dropping it.
+    print(f"p4: opened file not found locally: {client}", file=sys.stderr)
+    return None
+
+
 def p4_changed_files(root: Path, run: Runner = _run) -> list[Path]:
     """Files opened for add or edit under `root`, as resolved local paths."""
 
     resolved = Path(root).resolve()
-    filespec = str(resolved / "...")
-    filespec = re.sub("[#@*%]", lambda m: _P4_WILDCARDS[m.group()], filespec)
-    environment = _p4_environment(resolved)
-    environment["P4CHARSET"] = "utf8"
-    command = ["p4", "-C", "utf8", "-ztag", "fstat", "-Ro", "-T", "clientFile,action", filespec]
-    try:
-        code, stdout, stderr = run(command, resolved, environment)
-    except FileNotFoundError:
-        raise P4Error(127, "p4 was not found on PATH") from None
-    if code != 0:
-        if _EMPTY_OUTPUT in stderr.lower():
-            return []
-        raise P4Error(code, stderr.strip() or "p4 fstat failed")
-    found: set[Path] = set()
-    for record in _records(stdout):
-        if record.get("action") in _DROPPED_ACTIONS:
-            continue
-        client = record.get("clientFile")
-        if not client:
-            continue
-        path = Path(client).resolve()
-        if path.is_file() and path.is_relative_to(resolved):
-            found.add(path)
-        else:
-            # A record the local disk does not back: an out-of-sync client, a
-            # stale path, or a charset mismatch. Say so instead of dropping it.
-            print(f"p4: opened file not found locally: {client}", file=sys.stderr)
+    found = {_local_file(record, resolved) for record in _records(_opened_records(resolved, run))}
+    found.discard(None)
     return sorted(found)

@@ -147,6 +147,13 @@ _SPEC_END = "END_DEFINE_SPEC"
 _SLATE_BEGIN = frozenset({"SLATE_BEGIN_ARGS", "SLATE_USER_ARGS"})
 _SLATE_END = "SLATE_END_ARGS"
 _PURE_VIRTUAL = "PURE_VIRTUAL"
+_ENGINE_FORMS = {
+    _SPEC_BEGIN: "spec-begin",
+    _SPEC_END: "spec-end",
+    **{name: "slate-begin" for name in _SLATE_BEGIN},
+    _SLATE_END: "slate-end",
+    _PURE_VIRTUAL: "pure-virtual",
+}
 _INLINE_GENERATED = re.compile(rb"^\s*#\s*include\s+UE_INLINE_GENERATED_CPP_BY_NAME\b")
 _GENERATED_HEADER = re.compile(rb'^\s*#\s*include\s*["<][^">]*\.generated\.h[">]')
 
@@ -168,36 +175,27 @@ class Rules:
     generated_includes: bool = False
 
     def call_action(self, name: str) -> str | None:
-        if self.engine_forms:
-            if name == _SPEC_BEGIN:
-                return "spec-begin"
-            if name == _SPEC_END:
-                return "spec-end"
-            if name in _SLATE_BEGIN:
-                return "slate-begin"
-            if name == _SLATE_END:
-                return "slate-end"
-            if name == _PURE_VIRTUAL:
-                return "pure-virtual"
+        if self.engine_forms and name in _ENGINE_FORMS:
+            return _ENGINE_FORMS[name]
         if name in self.unwrap_calls:
             return "unwrap"
-        if name in self.stub_calls or any(p.fullmatch(name) for p in self.stub_patterns):
+        if _named(name, self.stub_calls, self.stub_patterns):
             return "stub"
         if name in self.erase_calls:
             return "erase"
         return None
 
     def is_statement(self, name: str) -> bool:
-        return name in self.statement_calls or any(
-            p.fullmatch(name) for p in self.statement_patterns
-        )
+        return _named(name, self.statement_calls, self.statement_patterns)
 
     def word_action(self, name: str) -> str | None:
-        if _EXPORT.fullmatch(name):
-            return "erase"
-        if name in self.erase_words or any(p.fullmatch(name) for p in self.erase_word_patterns):
+        if _EXPORT.fullmatch(name) or _named(name, self.erase_words, self.erase_word_patterns):
             return "erase"
         return None
+
+
+def _named(name: str, names: frozenset[str], patterns: tuple[re.Pattern, ...]) -> bool:
+    return name in names or any(pattern.fullmatch(name) for pattern in patterns)
 
 
 @dataclass(frozen=True)
@@ -370,19 +368,22 @@ def _directive_end(data: bytes, i: int) -> int:
     n = len(data)
     while i < n:
         comment_end = _skip_comment(data, i)
-        if comment_end is not None and comment_end > i:
+        if comment_end is not None:
             i = comment_end
             continue
-        if data[i] == 0x0A:
-            before = i - 1
-            if before >= 0 and data[before] == 0x0D:
-                before -= 1
-            if before >= 0 and data[before] == 0x5C:
-                i += 1
-                continue
+        if data[i] == 0x0A and not _continued(data, i):
             return i
         i += 1
     return n
+
+
+def _continued(data: bytes, newline: int) -> bool:
+    """The line that ends at `newline` ends in `\\`, before an optional `\\r`."""
+
+    before = newline - 1
+    if before >= 0 and data[before] == 0x0D:
+        before -= 1
+    return before >= 0 and data[before] == 0x5C
 
 
 def _matching_paren(data: bytes, open_at: int) -> int | None:
@@ -466,6 +467,27 @@ def _overwrite(buffer: bytearray, start: int, end: int, replacement: bytes = b""
 
 _STATEMENT_BEFORE = frozenset(b";{})")
 
+# Actions whose replacement does not depend on the arguments:
+# action -> (rewrite label, replacement, token the compiler then sees or None).
+_FIXED_REWRITES: dict[str, tuple[str, bytes, int | None]] = {
+    "stub": ("stub", b";", 0x3B),
+    "erase": ("erase", b"", None),
+    "spec-end": ("spec", b"};", 0x3B),
+    "slate-end": ("slate", b"};", 0x3B),
+    # PURE_VIRTUAL(...) is a body that only reports a fatal error.
+    "pure-virtual": ("pure-virtual", b"=0", 0x30),
+}
+
+
+def _raw_prefix(data: bytes, start: int, end: int) -> bool:
+    """`R`, `u8R`, `uR`, `UR` or `LR` right before a `"`: a raw string opens here."""
+
+    return data[start:end] in _RAW_PREFIXES and end < len(data) and data[end] == 0x22
+
+
+def _opens_call(data: bytes, i: int) -> bool:
+    return i < len(data) and data[i] == 0x28
+
 
 class _Rewriter:
     def __init__(self, data: bytes, rules: Rules):
@@ -512,29 +534,44 @@ class _Rewriter:
     def identifier(self, start: int) -> int:
         data = self.data
         end = _skip_ident(data, start)
-        word = data[start:end]
-        if word in _RAW_PREFIXES and end < len(data) and data[end] == 0x22:
+        if _raw_prefix(data, start, end):
             self.mark(0x22)
             return _skip_raw(data, end)
-        name = word.decode("utf-8", errors="replace")
-        open_at = _next_non_space(data, end)
-        if open_at < len(data) and data[open_at] == 0x28:
-            action = self.rules.call_action(name)
-            statement = action is None and self.rules.is_statement(name) and self.at_statement()
-            if action is not None or statement:
-                close_at = _matching_paren(data, open_at)
-                if close_at is not None:
-                    if statement:
-                        done = self.statement(name, start, close_at)
-                    else:
-                        done = self.call(name, action, start, open_at, close_at)
-                    if done:
-                        return close_at
+        name = data[start:end].decode("utf-8", errors="replace")
+        close_at = self.macro_call(name, start, end)
+        if close_at is not None:
+            return close_at
         if self.rules.word_action(name) is not None:
             self.record(name, "erase", start, end)
             return end
         self.mark(0x61, name)
         return end
+
+    def macro_call(self, name: str, start: int, end: int) -> int | None:
+        """Rewrite `name(...)` when the rules name it. The end of the call, or None."""
+
+        open_at = _next_non_space(self.data, end)
+        if not _opens_call(self.data, open_at):
+            return None
+        action = self.call_kind(name)
+        if action is None:
+            return None
+        close_at = _matching_paren(self.data, open_at)
+        if close_at is None:
+            return None
+        if self.call(name, action, start, open_at, close_at):
+            return close_at
+        return None
+
+    def call_kind(self, name: str) -> str | None:
+        """The rules' action for a call, `statement` for a statement macro here, or None."""
+
+        action = self.rules.call_action(name)
+        if action is not None:
+            return action
+        if self.rules.is_statement(name) and self.at_statement():
+            return "statement"
+        return None
 
     def statement(self, name: str, start: int, close_at: int) -> bool:
         """A statement macro with no `;` after it becomes an empty statement."""
@@ -547,86 +584,98 @@ class _Rewriter:
         return True
 
     def call(self, name: str, action: str, start: int, open_at: int, close_at: int) -> bool:
-        data = self.data
-        if action == "stub":
-            self.record(name, "stub", start, close_at, b";")
-            self.mark(0x3B)
-        elif action == "erase":
-            self.record(name, "erase", start, close_at)
-        elif action == "unwrap":
-            if not _single_string_argument(data, open_at, close_at):
-                return False
-            _overwrite(self.buffer, start, open_at + 1)
-            _overwrite(self.buffer, close_at - 1, close_at)
-            line = bisect.bisect_right(self._newlines, start - 1) + 1
-            self.rewrites.append(Rewrite(name, line, "unwrap", start, close_at))
-            self.mark(0x22)
-        elif action == "spec-begin":
-            spec = _first_argument(data, open_at, close_at)
+        """Apply `action` to the call. False leaves the call as written."""
+
+        fixed = _FIXED_REWRITES.get(action)
+        if fixed is not None:
+            self.fixed(name, fixed, start, close_at)
+            return True
+        if action == "statement":
+            return self.statement(name, start, close_at)
+        if action == "unwrap":
+            return self.unwrap(name, start, open_at, close_at)
+        if action == "spec-begin":
+            spec = _first_argument(self.data, open_at, close_at)
             self.record(name, "spec", start, close_at, f"class {spec} {{".encode("utf-8"))
             self.mark(0x7B)
-        elif action == "spec-end":
-            self.record(name, "spec", start, close_at, b"};")
-            self.mark(0x3B)
-        elif action == "slate-begin":
-            # SLATE_BEGIN_ARGS(SWidget) opens the FArguments struct and its
-            # constructor; the `{}` or `: _A(x) {}` written after it is the body.
-            replacement = b"struct FArgs{FArgs()"
-            if _room(data, start, close_at) < len(replacement):
-                replacement = b"struct A{A()"
-            self.record(name, "slate", start, close_at, replacement)
-            self.mark(0x29)
-        elif action == "slate-end":
-            self.record(name, "slate", start, close_at, b"};")
-            self.mark(0x3B)
-        else:  # pure-virtual: a body that only reports a fatal error
-            self.record(name, "pure-virtual", start, close_at, b"=0")
-            self.mark(0x30)
+            return True
+        self.slate_begin(name, start, close_at)
         return True
+
+    def fixed(self, name: str, rewrite: tuple[str, bytes, int | None], start: int, close_at: int) -> None:
+        label, replacement, token = rewrite
+        self.record(name, label, start, close_at, replacement)
+        if token is not None:
+            self.mark(token)
+
+    def unwrap(self, name: str, start: int, open_at: int, close_at: int) -> bool:
+        """`TEXT("x")` keeps the literal and blanks the macro name and parentheses."""
+
+        if not _single_string_argument(self.data, open_at, close_at):
+            return False
+        _overwrite(self.buffer, start, open_at + 1)
+        _overwrite(self.buffer, close_at - 1, close_at)
+        line = bisect.bisect_right(self._newlines, start - 1) + 1
+        self.rewrites.append(Rewrite(name, line, "unwrap", start, close_at))
+        self.mark(0x22)
+        return True
+
+    def slate_begin(self, name: str, start: int, close_at: int) -> None:
+        # SLATE_BEGIN_ARGS(SWidget) opens the FArguments struct and its
+        # constructor; the `{}` or `: _A(x) {}` written after it is the body.
+        replacement = b"struct FArgs{FArgs()"
+        if _room(self.data, start, close_at) < len(replacement):
+            replacement = b"struct A{A()"
+        self.record(name, "slate", start, close_at, replacement)
+        self.mark(0x29)
+
+    def skip_bom(self) -> int:
+        """A BOM is not a token. Blank it so the rewritten text carries no
+        stray character, and keep the first line a directive candidate."""
+
+        if not self.data.startswith(b"\xef\xbb\xbf"):
+            return 0
+        self.buffer[0:3] = b"   "
+        return 3
 
     def run(self) -> Preprocessed:
         data = self.data
         n = len(data)
-        i = 0
-        if data.startswith(b"\xef\xbb\xbf"):
-            # A BOM is not a token. Blank it so the rewritten text carries no
-            # stray character, and keep the first line a directive candidate.
-            self.buffer[0:3] = b"   "
-            i = 3
+        i = self.skip_bom()
         line_start = True
         while i < n:
             c = data[i]
-            if c == 0x0A:
-                line_start = True
-                i += 1
-                continue
             if c in _SPACE:
+                if c == 0x0A:
+                    line_start = True
                 i += 1
                 continue
             if c == 0x23 and line_start:  # '#'
                 i = self.directive(i)
                 continue
             line_start = False
-            comment_end = _skip_comment(data, i)
-            if comment_end is not None:
-                i = comment_end
-                continue
-            literal_end = _skip_literal(data, i)
-            if literal_end is not None:
-                self.mark(c)
-                i = literal_end
-                continue
-            if c in _DIGITS:
-                self.mark(0x30)
-                i = _skip_number(data, i)
-                continue
-            if c in _IDENT_START or c >= 0x80:
-                i = self.identifier(i)
-                continue
-            self.mark(c)
-            i += 1
+            i = self.token(i, c)
         text = bytes(self.buffer).decode("utf-8", errors="replace")
         return Preprocessed(text=text, rewrites=self.rewrites)
+
+    def token(self, i: int, c: int) -> int:
+        """Step over the comment, literal, number, identifier or punctuator at `i`."""
+
+        data = self.data
+        comment_end = _skip_comment(data, i)
+        if comment_end is not None:
+            return comment_end  # a comment is not a token
+        literal_end = _skip_literal(data, i)
+        if literal_end is not None:
+            self.mark(c)
+            return literal_end
+        if c in _DIGITS:
+            self.mark(0x30)
+            return _skip_number(data, i)
+        if c in _IDENT_START or c >= 0x80:
+            return self.identifier(i)
+        self.mark(c)
+        return i + 1
 
 
 def preprocess(source: str, rules: Rules = UNREAL) -> Preprocessed:
