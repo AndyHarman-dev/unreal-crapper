@@ -2,7 +2,7 @@ from pathlib import Path
 
 from crapper.cli import run
 from crapper.discover import is_test_file, iter_source_files, language_of
-from crapper.languages.cpp import functions_in_source
+from crapper.languages.cpp import definitions, functions_in_source
 from crapper.runners import run_coverage
 
 
@@ -266,3 +266,39 @@ def test_a_project_macro_listed_in_the_config_stops_the_parse_error(tmp_path, ca
     found = _read(tmp_path, "Source/Game/Private/Save.cpp")
     assert "parse error" not in capsys.readouterr().err
     assert found["Capture"].complexity == 2
+
+
+def test_definitions_carry_the_node_and_the_profile(tmp_path):
+    _unreal_module(tmp_path)
+    source = "void AFoo::Bar()\n{\n    check(true);\n}\n"
+    path = _write(tmp_path, "Source/Game/Foo.cpp", source)
+    (found,) = definitions(source, path.as_posix(), tmp_path.as_posix())
+    assert found.function.name == "Bar"
+    assert found.profile == "unreal"
+    assert found.node.type == "function_definition"
+    assert found.data[found.node.start_byte : found.node.end_byte].startswith(b"void AFoo::Bar()")
+    assert found.error_line is None and not found.first_branch
+
+
+ELSE_IF_IN_BRANCH = """\
+void UAnim::Init()
+{
+    if (Data)
+    {
+        Bind();
+    }
+#if !(UE_BUILD_SHIPPING || UE_BUILD_TEST)
+    else if (Debug.All || Debug.System)
+    {
+        Report();
+    }
+#endif
+}
+"""
+
+
+def test_definitions_take_the_first_branch_twin_quietly(tmp_path, capsys):
+    path = _write(tmp_path, "Foo.cpp", ELSE_IF_IN_BRANCH)
+    (found,) = definitions(ELSE_IF_IN_BRANCH, path.as_posix(), tmp_path.as_posix())
+    assert found.first_branch and found.error_line is None
+    assert capsys.readouterr().err == ""

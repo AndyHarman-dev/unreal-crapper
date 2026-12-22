@@ -250,9 +250,20 @@ class _Source:
 
 
 @dataclass(frozen=True)
-class _Scored:
+class Definition:
+    """One function definition: its score and the syntax node it came from.
+
+    `node` belongs to the tree parsed from `data`, the preprocessed bytes
+    (same length and lines as the file). Dryer normalizes `node`; crapper
+    keeps `function` only.
+    """
+
     function: Function
+    node: object
+    data: bytes
+    profile: str  # "unreal" or "generic": which macro rule set was applied
     error_line: int | None  # first parse error inside the function, or None
+    first_branch: bool  # taken from the first-branch parse (see the module docstring)
 
 
 def _source(path: str, project_root: str | None) -> _Source:
@@ -266,33 +277,42 @@ def _source(path: str, project_root: str | None) -> _Source:
 def functions_in_source(
     source: str, path: str, project_root: str | None = None
 ) -> list[Function]:
+    found = definitions(source, path, project_root)
+    _report(path, found)
+    return [definition.function for definition in found]
+
+
+def definitions(source: str, path: str, project_root: str | None = None) -> list[Definition]:
+    """Every function definition with a body, `#if` fallback applied. Prints nothing.
+
+    A file with a generated banner has none.
+    """
+
     if unreal.has_generated_banner(source):
         return []
     context = _source(path, project_root)
     every_branch = _score(source, context, first_branch=False)
-    if all(scored.error_line is None for scored in every_branch):
-        return [scored.function for scored in every_branch]
-    merged = _merge(every_branch, _score(source, context, first_branch=True))
-    _report(path, every_branch, merged)
-    return [scored.function for scored in merged]
+    if all(found.error_line is None for found in every_branch):
+        return every_branch
+    return _merge(every_branch, _score(source, context, first_branch=True))
 
 
-def _score(source: str, context: _Source, first_branch: bool) -> list[_Scored]:
+def _score(source: str, context: _Source, first_branch: bool) -> list[Definition]:
     data, tree = parse(preprocess(source, context.rules, first_branch).text, "cpp")
     skip = _skipper(data, context.rules)
-    found: list[_Scored] = []
+    found: list[Definition] = []
     stack = [tree.root_node]
     while stack:
         node = stack.pop()
         if node.type == "function_definition" and not _inside_executable(node):
-            scored = _scored(data, node, context, skip)
+            scored = _scored(data, node, context, skip, first_branch)
             if scored is not None:
                 found.append(scored)
         stack.extend(reversed(node.children))
     return found
 
 
-def _scored(data: bytes, node, context: _Source, skip) -> _Scored | None:
+def _scored(data: bytes, node, context: _Source, skip, first_branch: bool) -> Definition | None:
     if node.child_by_field_name("body") is None:
         return None  # = default, = delete
     split = _definition_name(data, node)
@@ -310,14 +330,16 @@ def _scored(data: bytes, node, context: _Source, skip) -> _Scored | None:
         start_byte=node.start_byte,
         end_byte=node.end_byte,
     )
-    return _Scored(function, _first_error_line(node))
+    return Definition(
+        function, node, data, context.rules.profile, _first_error_line(node), first_branch
+    )
 
 
 def _overlap(a: Function, b: Function) -> bool:
     return a.start_byte < b.end_byte and b.start_byte < a.end_byte
 
 
-def _take_twin(pool: list[_Scored], function: Function) -> _Scored | None:
+def _take_twin(pool: list[Definition], function: Function) -> Definition | None:
     """Remove and return the pool's entry for the same function: same name, overlapping span."""
 
     for index, candidate in enumerate(pool):
@@ -326,14 +348,14 @@ def _take_twin(pool: list[_Scored], function: Function) -> _Scored | None:
     return None
 
 
-def _merge(every_branch: list[_Scored], first_branch: list[_Scored]) -> list[_Scored]:
+def _merge(every_branch: list[Definition], first_branch: list[Definition]) -> list[Definition]:
     """Clean scores from the full parse; a broken function takes a clean first-branch twin.
 
     Functions only the first-branch parse finds, overlapping nothing kept, are added.
     """
 
     pool = list(first_branch)
-    merged: list[_Scored] = []
+    merged: list[Definition] = []
     for scored in every_branch:
         twin = _take_twin(pool, scored.function)
         better = scored.error_line is not None and twin is not None and twin.error_line is None
@@ -344,10 +366,9 @@ def _merge(every_branch: list[_Scored], first_branch: list[_Scored]) -> list[_Sc
     return merged
 
 
-def _report(path: str, every_branch: list[_Scored], merged: list[_Scored]) -> None:
-    original = {id(scored) for scored in every_branch}
-    fallback = [s.function.name for s in merged if id(s) not in original]
-    broken = [f"{s.function.name} (line {s.error_line})" for s in merged if s.error_line is not None]
+def _report(path: str, found: list[Definition]) -> None:
+    fallback = [s.function.name for s in found if s.first_branch]
+    broken = [f"{s.function.name} (line {s.error_line})" for s in found if s.error_line is not None]
     if fallback:
         print(
             f"{path}: scored {', '.join(fallback[:3])}{_more(fallback)} with the first branch of "

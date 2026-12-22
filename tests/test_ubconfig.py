@@ -3,7 +3,15 @@ from pathlib import Path
 import pytest
 
 from crapper.cli import run
-from crapper.ubconfig import ConfigError, MacroConfig, config_for, find_config, load_macros
+from crapper.ubconfig import (
+    ConfigError,
+    DryerSettings,
+    MacroConfig,
+    config_for,
+    find_config,
+    load_dryer,
+    load_macros,
+)
 
 
 def _config(root: Path, text: str) -> Path:
@@ -80,3 +88,27 @@ def test_crapper_stops_before_any_work_on_a_bad_config(tmp_path, capsys):
     assert run(["--root", str(tmp_path), "--no-coverage"]) == 1
     assert "unknown [macros] key erse" in capsys.readouterr().err
     assert not (tmp_path / ".metrics").exists()
+
+
+def test_dryer_ignore_functions_are_read(tmp_path):
+    path = _config(tmp_path, '[dryer]\nignore_functions = ["RegisterCommands", "Setup_2"]\n')
+    load_dryer.cache_clear()
+    assert load_dryer(path) == DryerSettings(ignore_functions=("RegisterCommands", "Setup_2"))
+    assert load_dryer(None) == DryerSettings()
+
+
+@pytest.mark.parametrize(
+    "text, message",
+    [
+        ("[dryer]\nignore = []\n", "unknown [dryer] key ignore"),
+        ('[dryer]\nignore_functions = "Setup"\n', "dryer.ignore_functions must be a list"),
+        ('[dryer]\nignore_functions = ["A::B"]\n', "'A::B' is not a function name"),
+    ],
+)
+def test_a_wrong_dryer_setting_is_an_error_that_names_the_file(tmp_path, text, message):
+    path = _config(tmp_path, text)
+    load_dryer.cache_clear()
+    with pytest.raises(ConfigError) as caught:
+        load_dryer(path)
+    assert str(path) in str(caught.value)
+    assert message in str(caught.value)

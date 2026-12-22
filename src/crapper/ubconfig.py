@@ -1,8 +1,9 @@
 """Per-project settings in `.ubmode/unreal.toml`, starting with the project's own macros.
 
 The nearest `.ubmode/unreal.toml` above a source file applies to it. The
-tables read here are `[macros]`, and `[project]`, `[tests]`, `[coverage]` for
-the Unreal coverage runner (`UnrealSettings`); other tables are left alone.
+tables read here are `[macros]`, `[project]`, `[tests]`, `[coverage]` for
+the Unreal coverage runner (`UnrealSettings`), and `[dryer]`; other tables
+are left alone.
 
 ```toml
 [project]
@@ -23,6 +24,9 @@ keep  = ["check"]              # never rewrite these, even if a built-in rule wo
 
 [macros.rewrite]               # replace the name with C++ that parses
 MY_SCOPE_GUARD = "auto _=[&]()"
+
+[dryer]
+ignore_functions = ["RegisterConsoleCommands"]  # never compared as duplicates
 ```
 
 A rewrite replaces the macro's name only; whatever follows it stays. The
@@ -93,6 +97,7 @@ def check_files(files: list[Path]) -> None:
     for config in {config_for(file) for file in files}:
         load_macros(config)
         load_settings(config)
+        load_dryer(config)
 
 
 @dataclass(frozen=True)
@@ -117,6 +122,26 @@ _SETTINGS = {
     },
     "coverage": {"opencppcoverage": ("opencppcoverage", str)},
 }
+
+
+@dataclass(frozen=True)
+class DryerSettings:
+    """`[dryer]`: function names dryer never compares, on top of its built-in list."""
+
+    ignore_functions: tuple[str, ...] = ()
+
+
+@lru_cache(maxsize=64)
+def load_dryer(config: Path | None) -> DryerSettings:
+    if config is None:
+        return DryerSettings()
+    keys = {"ignore_functions": ("ignore_functions", list)}
+    values = _table_values(config, "dryer", _toml(config).get("dryer", {}), keys)
+    names = values.get("ignore_functions", [])
+    for name in names:
+        if not isinstance(name, str) or not _IDENTIFIER.fullmatch(name):
+            raise ConfigError(f"{config}: dryer.ignore_functions: {name!r} is not a function name")
+    return DryerSettings(ignore_functions=tuple(names))
 
 
 @lru_cache(maxsize=64)
