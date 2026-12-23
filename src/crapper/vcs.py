@@ -1,7 +1,7 @@
-"""Decide which VCS owns a tree, and list the files Perforce has open in it.
+"""Decide which VCS owns a tree, and list the files changed in it.
 
-git stays with each tool's own `--changed` code. This module only adds the
-Perforce path, so crapper, dryer and mutator share one decision:
+`changed_files` is `--changed` for crapper and mutator, and for dryer when
+crapper is installed. Which VCS answers is one shared decision:
 
 - `UBMODE_VCS=git` or `UBMODE_VCS=p4` forces the choice.
 - Otherwise the nearest marker above the root wins: a `.git` entry, or a
@@ -20,6 +20,14 @@ raised, because an empty list would read as "nothing changed".
 Perforce lists opened files with `p4 -ztag fstat -Ro`. Files have to be
 opened (checked out) before they are edited, so opened files are the change.
 Deleted files are left out, as git deletions are.
+
+git lists added, modified and untracked files with `git status -z`. A Git
+repository nested in the tree, such as a plugin with its own `.git`, is one
+directory entry in the outer status, so its own changes are listed by asking
+that repository directly, unless it sits under a skipped directory (such as
+build output, caches, or ThirdParty). Status output is read as
+bytes and decoded with `os.fsdecode`, because a path name is not guaranteed
+to be valid UTF-8 on every filesystem; git's messages are decoded leniently.
 """
 
 from __future__ import annotations
@@ -30,6 +38,8 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Callable
+
+from crapper import discover
 
 RunResult = tuple[int, str, str]
 Runner = Callable[[list[str], Path, dict[str, str]], RunResult]
@@ -42,12 +52,26 @@ _P4_WILDCARDS = {"#": "%23", "@": "%40", "*": "%2A", "%": "%25"}  # one pass, no
 _EMPTY_OUTPUT = "not opened on this client"
 
 
-class P4Error(Exception):
-    """Perforce could not list opened files. `code` is p4's exit status."""
+# Exit status when `--changed` selected nothing, so no gate ran. Free in
+# crapper, dryer and mutator.
+NOT_INSPECTED = 4
+
+
+class VcsError(Exception):
+    """The VCS could not list the changed files. `code` is the exit status to return."""
 
     def __init__(self, code: int, message: str) -> None:
         super().__init__(message)
         self.code = code
+        self.message = message
+
+
+class P4Error(VcsError):
+    """Perforce could not list opened files. `code` is p4's exit status."""
+
+
+class GitError(VcsError):
+    """git could not list changed files. `code` is git's exit status, or NOT_INSPECTED."""
 
 
 def _p4config_names() -> tuple[str, ...]:
@@ -189,3 +213,57 @@ def p4_changed_files(root: Path, run: Runner = _run) -> list[Path]:
     found = {_local_file(record, resolved) for record in _records(_opened_records(resolved, run))}
     found.discard(None)
     return sorted(found)
+
+
+_GIT_STATUS = ("status", "--porcelain", "-z", "--no-renames", "--untracked-files=all", "--", ".")
+
+
+def _git(root: Path, *args: str) -> bytes:
+    """Run git in `root` and return its stdout bytes.
+
+    Bytes, not text: a path name is not guaranteed to be valid UTF-8 on every
+    filesystem, so names are decoded only where `os.fsdecode` can see them.
+    """
+
+    result = subprocess.run(
+        ["git", "-C", os.fspath(root), *args], capture_output=True, check=False,
+    )
+    if result.returncode != 0:
+        message = result.stderr.decode("utf-8", "replace").strip() or "git status failed"
+        raise GitError(result.returncode, message)
+    return result.stdout
+
+
+def git_changed_files(root: Path, *, skip_dirs: frozenset[str] | set[str] = discover.SKIP_DIRS) -> list[Path]:
+    """Added, modified and untracked files under `root`, as resolved paths.
+
+    `-z` keeps spaces and non-ASCII names intact. A missing path, including a
+    deletion, is left out. A rename is the new file only. A nested Git
+    repository's own changes are included by asking it directly, unless it
+    sits under a directory the tools skip anyway.
+    """
+
+    top = Path(os.fsdecode(_git(root, "rev-parse", "--show-toplevel").removesuffix(b"\n")))
+    limit = root.resolve()
+    found: list[Path] = []
+    for entry in _git(root, *_GIT_STATUS).split(b"\0"):
+        if len(entry) <= 3:
+            continue
+        candidate = top / os.fsdecode(entry[3:])
+        path = candidate.resolve()
+        if path == limit or not path.is_relative_to(limit):
+            continue
+        if path.is_file():
+            found.append(path)
+        elif not candidate.is_symlink() and (path / ".git").exists():
+            if skip_dirs.isdisjoint(path.relative_to(limit).parts):
+                found.extend(git_changed_files(path, skip_dirs=skip_dirs))
+    return found
+
+
+def changed_files(root: Path, *, skip_dirs: frozenset[str] | set[str] = discover.SKIP_DIRS) -> list[Path]:
+    """`--changed`: the files the VCS that owns `root` reports added or edited."""
+
+    if detect(root) == "p4":
+        return p4_changed_files(root)
+    return git_changed_files(root, skip_dirs=skip_dirs)

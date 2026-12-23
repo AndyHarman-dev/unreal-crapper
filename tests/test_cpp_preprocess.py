@@ -92,6 +92,34 @@ def test_comments_and_strings_are_left_alone():
     assert lines[4] == "int32 Count;"
 
 
+def test_parenthesized_member_pointer_call_parses_without_shifting_source():
+    source = (
+        'struct Reader {\r\n'
+        '    template <class T> bool Read(T& Out, bool (Reader::*Callback)(T&)) {\r\n'
+        '        // café ->*\r\n'
+        '        const char* Syntax = R"(this->*Callback)";\r\n'
+        '        if (!(this ->* /* callback */ Callback)(Out)) { return false; }\r\n'
+        '        return true;\r\n'
+        '    }\r\n'
+        '};\r\n'
+        'struct Proxy { int operator->*(int Key) { return Key; } };\r\n'
+    )
+    result = preprocess(source, GENERIC)
+    _same_shape(source, result.text)
+    assert _errors(result.text) == 0
+    assert 'if (!(this  .* /* callback */ Callback)(Out))' in result.text
+    assert result.text.replace('this  .* /*', 'this ->* /*') == source
+    (rewrite,) = result.rewrites
+    assert source.encode('utf-8')[rewrite.start_byte:rewrite.end_byte] == b'->*'
+
+
+def test_pointer_to_member_expressions_other_than_the_call_keep_their_grouping():
+    source = 'int Read(Field* Ptr, int Field::*Member) { return (*Ptr)->*Member; }\n'
+    result = preprocess(source, GENERIC)
+    assert result.text == source
+    assert not result.rewrites
+
+
 def test_an_unbalanced_macro_is_left_as_written():
     source = "UPROPERTY(EditAnywhere\nint32 Count;\n"
     result = preprocess(source, UNREAL)

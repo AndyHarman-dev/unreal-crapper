@@ -42,7 +42,7 @@ def _write(root: Path, relative: str, source: str) -> None:
 
 
 class _Completed:
-    def __init__(self, returncode: int, stdout: str, stderr: str = "") -> None:
+    def __init__(self, returncode: int, stdout: bytes, stderr: bytes = b"") -> None:
         self.returncode = returncode
         self.stdout = stdout
         self.stderr = stderr
@@ -51,8 +51,8 @@ class _Completed:
 def _git_status(root: Path, status: str):
     def fake(args, **_kwargs):
         if "rev-parse" in args:
-            return _Completed(0, f"{root.resolve()}\n")
-        return _Completed(0, status)
+            return _Completed(0, f"{root.resolve()}\n".encode())
+        return _Completed(0, status.encode())
 
     return fake
 
@@ -186,15 +186,15 @@ def test_selects_directories_filters_and_changed_files(tmp_path, monkeypatch, ca
     assert "No source files" in capsys.readouterr().out
 
     monkeypatch.setattr(
-        "crapper.cli.subprocess.run",
+        "crapper.vcs.subprocess.run",
         _git_status(tmp_path, " M src/demo/core.clj\0"),
     )
     assert run(["--root", str(tmp_path), "--no-coverage", "--changed"]) == 0
     assert ':name "choose"' in (tmp_path / ".metrics" / "crap.edn").read_text(encoding="utf-8")
 
     monkeypatch.setattr(
-        "crapper.cli.subprocess.run",
-        lambda *_args, **_kwargs: _Completed(128, "", "fatal: not a git repository"),
+        "crapper.vcs.subprocess.run",
+        lambda *_args, **_kwargs: _Completed(128, b"", b"fatal: not a git repository"),
     )
     assert run(["--root", str(tmp_path), "--no-coverage", "--changed"]) == 128
     captured = capsys.readouterr()
@@ -245,23 +245,20 @@ def test_changed_files_follow_git_status(tmp_path, monkeypatch, capsys):
         seen["args"] = args
         seen.update(kwargs)
         if "rev-parse" in args:
-            return _Completed(0, f"{tmp_path.resolve()}\n")
-        return _Completed(0, " M x\0?? sources/keep.py\0")
+            return _Completed(0, f"{tmp_path.resolve()}\n".encode())
+        return _Completed(0, b" M x\0?? sources/keep.py\0")
 
-    monkeypatch.setattr("crapper.cli.subprocess.run", fake)
+    monkeypatch.setattr("crapper.vcs.subprocess.run", fake)
     found = _changed_files(tmp_path)
     assert seen["check"] is False
-    assert seen["capture_output"] is True
-    assert seen["text"] is True
-    assert seen["encoding"] == "utf-8"
     assert "-z" in seen["args"]
     assert "--no-renames" in seen["args"]
     assert "--untracked-files=all" in seen["args"]
     assert found == [named.resolve(), keep.resolve()]
 
     monkeypatch.setattr(
-        "crapper.cli.subprocess.run",
-        lambda *_a, **_k: _Completed(1, "", "git failed"),
+        "crapper.vcs.subprocess.run",
+        lambda *_a, **_k: _Completed(1, b"", b"git failed"),
     )
     with pytest.raises(GitError, match="git failed") as failed:
         _changed_files(tmp_path)
@@ -269,8 +266,8 @@ def test_changed_files_follow_git_status(tmp_path, monkeypatch, capsys):
     assert capsys.readouterr().err == ""
 
     monkeypatch.setattr(
-        "crapper.cli.subprocess.run",
-        lambda *_a, **_k: _Completed(128, "", ""),
+        "crapper.vcs.subprocess.run",
+        lambda *_a, **_k: _Completed(128, b"", b""),
     )
     with pytest.raises(GitError, match="git status failed") as silent:
         _changed_files(tmp_path)
@@ -278,10 +275,10 @@ def test_changed_files_follow_git_status(tmp_path, monkeypatch, capsys):
 
     def status_fails(args, **kwargs):
         if "rev-parse" in args:
-            return _Completed(0, f"{tmp_path.resolve()}\n")
-        return _Completed(1, "", "")
+            return _Completed(0, f"{tmp_path.resolve()}\n".encode())
+        return _Completed(1, b"", b"")
 
-    monkeypatch.setattr("crapper.cli.subprocess.run", status_fails)
+    monkeypatch.setattr("crapper.vcs.subprocess.run", status_fails)
     with pytest.raises(GitError, match="git status failed") as status:
         _changed_files(tmp_path)
     assert status.value.code == 1
@@ -303,7 +300,7 @@ def test_changed_selection_ignores_files_git_did_not_name(tmp_path, monkeypatch,
     _write(tmp_path, "src/other.clj", "(ns demo.other)\n\n(defn other [] 1)\n")
 
     monkeypatch.setattr(
-        "crapper.cli.subprocess.run",
+        "crapper.vcs.subprocess.run",
         _git_status(tmp_path, "?? src/kept.clj\0"),
     )
     assert run(["--root", str(tmp_path), "--no-coverage", "--changed"]) == 0
@@ -386,6 +383,17 @@ def test_changed_files_from_a_real_git_status(tmp_path):
     assert "Outside" not in nested
     assert "Cafe" not in nested
     assert "New" not in nested
+
+
+def test_changed_with_no_sources_exits_four_without_analyzing(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("UBMODE_VCS", "git")
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    _write(tmp_path, "notes.md", "not source\n")
+    assert run(["--root", str(tmp_path), "--no-coverage", "--changed"]) == 4
+    captured = capsys.readouterr()
+    assert "no complexity or coverage was measured" in captured.err
+    assert "No source files" not in captured.out
+    assert not (tmp_path / ".metrics" / "crap.edn").exists()
 
 
 def test_changed_outside_a_repository_returns_gits_status(tmp_path, capsys):

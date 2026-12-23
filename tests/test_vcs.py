@@ -176,6 +176,74 @@ def test_no_such_file_is_an_error_not_a_success(tmp_path):
         vcs.p4_changed_files(tmp_path, run=run)
 
 
+def _git_repo(path: Path) -> None:
+    import subprocess
+
+    path.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q"], cwd=path, check=True)
+
+
+def test_git_lists_added_and_edited_files_under_the_root(tmp_path, monkeypatch):
+    monkeypatch.setenv("UBMODE_VCS", "git")
+    _git_repo(tmp_path)
+    (tmp_path / "fresh").mkdir()
+    added = tmp_path / "fresh" / "café.cpp"
+    added.write_text("", encoding="utf-8")
+    assert vcs.changed_files(tmp_path) == [added.resolve()]
+
+
+def test_a_nested_git_repositorys_changes_are_listed_with_the_outer_ones(tmp_path, monkeypatch):
+    """The outer status shows a nested repo as one directory; its own status has the files."""
+
+    monkeypatch.setenv("UBMODE_VCS", "git")
+    _git_repo(tmp_path)
+    nested = tmp_path / "Plugins" / "Kit"
+    _git_repo(nested)
+    inner = nested / "Source" / "Edited.cpp"
+    inner.parent.mkdir()
+    inner.write_text("", encoding="utf-8")
+    outer = tmp_path / "Outer.cpp"
+    outer.write_text("", encoding="utf-8")
+    assert sorted(vcs.changed_files(tmp_path)) == sorted([outer.resolve(), inner.resolve()])
+
+
+def test_a_clean_nested_git_repository_adds_nothing(tmp_path, monkeypatch):
+    monkeypatch.setenv("UBMODE_VCS", "git")
+    _git_repo(tmp_path)
+    _git_repo(tmp_path / "Plugins" / "Kit")
+    assert vcs.changed_files(tmp_path) == []
+
+
+def test_a_nested_repository_in_a_skipped_directory_is_not_read(tmp_path, monkeypatch):
+    monkeypatch.setenv("UBMODE_VCS", "git")
+    _git_repo(tmp_path)
+    library = tmp_path / "ThirdParty" / "Lib"
+    _git_repo(library)
+    (library / "lib.cpp").write_text("", encoding="utf-8")
+    assert vcs.changed_files(tmp_path) == []
+
+
+def test_git_failures_keep_gits_status_and_text(tmp_path, monkeypatch):
+    monkeypatch.setenv("UBMODE_VCS", "git")
+    with pytest.raises(vcs.GitError, match="not a git repository") as failed:
+        vcs.changed_files(tmp_path)
+    assert failed.value.code == 128
+
+
+def test_a_git_message_that_is_not_utf8_is_still_reported(tmp_path, monkeypatch):
+    import subprocess
+
+    monkeypatch.setenv("UBMODE_VCS", "git")
+
+    def fail(args, **kwargs):
+        return subprocess.CompletedProcess(args, 128, b"", b"fatal: d\xe9p\xf4t introuvable\n")
+
+    monkeypatch.setattr(vcs.subprocess, "run", fail)
+    with pytest.raises(vcs.GitError, match="fatal: d.p.t introuvable") as failed:
+        vcs.changed_files(tmp_path)
+    assert failed.value.code == 128
+
+
 def test_a_record_missing_on_disk_is_reported(tmp_path, capsys):
     record = _ztag({"clientFile": str(tmp_path / "Бой.cpp"), "action": "edit"})
     run = FakeRun(stdout=record)

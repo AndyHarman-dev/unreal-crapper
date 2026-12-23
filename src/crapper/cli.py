@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -60,8 +59,12 @@ Options:
   -s, --source-root <path>      Walk this tree instead of the project root.
                                 May be repeated.
   --changed                     Analyze added and modified source files from
-                                git status.
-  --no-coverage                 Score complexity only. Coverage and CRAP are N/A.
+                                the nearest VCS (Git or Perforce), including
+                                edits inside nested Git repos and submodules.
+                                Exit 4 when it selects none: nothing ran.
+  --no-coverage                 Skip coverage: complexity only, CRAP not scored.
+                                Not the CRAP gate, and not a sign that coverage
+                                is unavailable. Omit it to measure coverage.
   --use-existing-coverage       Read coverage already on disk. Do not rerun tests.
   --coverage-command <cmd>      Run this command instead of the per-language
                                 coverage tools, then read the reports it wrote.
@@ -219,58 +222,13 @@ class GitError(Exception):
         self.code = code
 
 
-def _git(root: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", "-C", str(root), *args],
-        check=False,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-    )
-
-
 def _changed_files(root: Path) -> list[Path]:
-    """Added and modified files from git, including files in new directories.
+    """Added and modified files from the VCS that owns the tree at `root`."""
 
-    Paths come from `git status -z`, which does not quote non-ASCII names.
-    They are resolved from the repository root, then limited to `root`, so
-    `--root` can be a subdirectory. Deleted files are left out.
-    """
-
-    if vcs.detect(root) == "p4":
-        return _p4_changed_files(root)
-    return _git_changed_files(root)
-
-
-def _p4_changed_files(root: Path) -> list[Path]:
     try:
-        return vcs.p4_changed_files(root)
-    except vcs.P4Error as exc:
+        return vcs.changed_files(root)
+    except vcs.VcsError as exc:
         raise GitError(exc.code, str(exc)) from None
-
-
-def _git_output(root: Path, args: list[str]) -> str:
-    result = _git(root, args)
-    if result.returncode != 0:
-        raise GitError(result.returncode, result.stderr.strip() or "git status failed")
-    return result.stdout
-
-
-_GIT_STATUS = ["status", "--porcelain", "-z", "--no-renames", "--untracked-files=all", "--", "."]
-
-
-def _git_changed_files(root: Path) -> list[Path]:
-    top = Path(_git_output(root, ["rev-parse", "--show-toplevel"]).strip())
-    status = _git_output(root, _GIT_STATUS)
-    limit = root.resolve()
-    found: list[Path] = []
-    for entry in status.split("\0"):
-        if len(entry) < 4:
-            continue
-        path = (top / entry[3:]).resolve()
-        if path.is_file() and path.is_relative_to(limit):
-            found.append(path)
-    return found
 
 
 def _positionals(root: Path, args: list[str]) -> tuple[list[Path], list[str]]:
@@ -370,6 +328,13 @@ def run(argv: list[str] | None = None) -> int:
         print(str(exc), file=sys.stderr)
         return exc.code
     if not files:
+        if options.changed:
+            print(
+                "--changed selected no source files, so no complexity or coverage was measured. "
+                "Test files count only when named explicitly.",
+                file=sys.stderr,
+            )
+            return vcs.NOT_INSPECTED
         print("No source files to analyze.")
         return 0
     try:
@@ -387,7 +352,16 @@ def run(argv: list[str] | None = None) -> int:
     metrics = write_metrics(entries, root)
     print(format_report(entries), end="", flush=True)
     print(f"Wrote {metrics}", file=sys.stderr)
+    if options.no_coverage:
+        print(_NO_COVERAGE_NOTE, file=sys.stderr)
     return _threshold_status(options, entries)
+
+
+_NO_COVERAGE_NOTE = (
+    "Coverage skipped (--no-coverage); complexity only, no CRAP score. "
+    "This is not a coverage result and does not mean coverage is unavailable: "
+    "run without --no-coverage to measure it."
+)
 
 
 def _tolerate_console_encoding() -> None:

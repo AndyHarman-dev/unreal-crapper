@@ -4,7 +4,7 @@ tree-sitter-cpp does not expand macros, and Unreal code is full of them:
 `UCLASS(...)`, `UPROPERTY(...)`, `GAME_API`, `DECLARE_*_DELEGATE*(...)`,
 `BEGIN_DEFINE_SPEC(...)`. Left alone they turn most headers into ERROR nodes.
 
-`preprocess` rewrites the macros a rule set names and nothing else:
+`preprocess` rewrites the macros a rule set names:
 
 - erase      `NAME(...)` or a bare `NAME` becomes spaces
 - stub       `NAME(...)` becomes `;` and spaces, an empty declaration
@@ -14,6 +14,10 @@ tree-sitter-cpp does not expand macros, and Unreal code is full of them:
              `#include UE_INLINE_GENERATED_CPP_BY_NAME(X)` become spaces
 - rewrite    the name `NAME` becomes given text no longer than it:
              `ON_SCOPE_EXIT {...};` becomes `auto _=[&]() {...};`
+
+For parsing `(receiver->*member)(...)` with a named receiver and member,
+`->*` becomes ` .*`. Tree-sitter-cpp supports the dot-star form; the rewrite
+is limited to this call shape so it cannot change the grouping of operands.
 
 Every rewrite keeps the UTF-8 byte length and every `\\n` and `\\r`, so a line
 number or byte span in the rewritten text points at the same place in the
@@ -518,6 +522,7 @@ def _overwrite(buffer: bytearray, start: int, end: int, replacement: bytes = b""
 
 
 _STATEMENT_BEFORE = frozenset(b";{})")
+_ARROW_STAR = b"->*"
 
 # Actions whose replacement does not depend on the arguments:
 # action -> (rewrite label, replacement, token the compiler then sees or None).
@@ -753,8 +758,25 @@ class _Rewriter:
             return _skip_number(data, i)
         if c in _IDENT_START or c >= 0x80:
             return self.identifier(i)
+        if c == 0x2D and data.startswith(_ARROW_STAR, i) and self.member_pointer_call(i):
+            end = i + len(_ARROW_STAR)
+            self.record("->*", "member-pointer", i, end, b" .*")
+            self.mark(0x2A)
+            return end
         self.mark(c)
         return i + 1
+
+    def member_pointer_call(self, i: int) -> bool:
+        """Whether `i` is the operator in `(identifier->*identifier)(...)`."""
+
+        if self.prev2 != 0x28 or self.prev_word in (None, "operator"):
+            return False
+        data = self.data
+        member = _next_significant(data, i + len(_ARROW_STAR))
+        if member == len(data) or not (data[member] in _IDENT_START or data[member] >= 0x80):
+            return False
+        close = _next_significant(data, _skip_ident(data, member))
+        return data[close:close + 1] == b")" and _opens_call(data, _next_significant(data, close + 1))
 
 
 def _inside_any(byte: int, spans: list[tuple[int, int]]) -> bool:

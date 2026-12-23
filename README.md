@@ -22,10 +22,10 @@ The first run creates `.venv` and installs the tool. From a project root it walk
 - `.metrics/crap.edn`, replaced on every successful analysis
 
 ```bash
-./crapper --no-coverage                  # complexity only; coverage is N/A
+./crapper --no-coverage                  # complexity only; coverage not measured
 ./crapper --use-existing-coverage        # read reports already on disk
 ./crapper src/demo/core.clj src/ui       # these files and trees
-./crapper --changed                      # git additions and edits
+./crapper --changed                      # additions and edits (Git or Perforce; exit 4 if none)
 ./crapper combat                         # path fragment, same idea as crap4clj
 ./crapper --threshold 30                 # exit 2 when the worst score is higher
 ```
