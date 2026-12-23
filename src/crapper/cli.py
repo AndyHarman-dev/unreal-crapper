@@ -67,8 +67,8 @@ Options:
                                 coverage tools, then read the reports it wrote.
   --threshold <number>          Exit 2 when the worst CRAP score is above this.
   --test-filter <filter>        Unreal C++: the automation test name prefix to
-                                measure coverage with. Overrides [tests]
-                                default_filter in .ubmode/unreal.toml.
+                                measure coverage with. Overrides [tests.map]
+                                and [tests] default_filter in .ubmode/unreal.toml.
 
 Arguments:
   path              File or directory to analyze. Test paths are included when

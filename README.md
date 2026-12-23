@@ -96,6 +96,23 @@ Swift coverage is region coverage. llvm-cov code regions count; branch, gap, ski
 
 Each llvm-cov region is `(start_line, end_line, count)` on `SwiftFile.regions`. `SwiftFile.line_covered(line)` is true when the innermost region containing that line has a count greater than zero. A nested region with count zero leaves its lines uncovered, and a line in no region is uncovered. A segment is one line, so its start and end are the same. CRAP still counts each region once, and only when its start line lies in the function. An xccov summary stays `(line, covered, executable)` and is not a region, so `line_covered` does not read it.
 
+## Unreal coverage and test selection
+
+On Windows, build the Development Editor target first. crapper runs OpenCppCoverage with a focused Unreal automation filter and subtracts a startup-only run. Choose the filter explicitly with `--test-filter` or set up a project-owned mapping in `.ubmode/unreal.toml`:
+
+```toml
+[tests]
+default_filter = "Project.Smoke" # optional fallback
+
+[tests.map]
+"Source/**/Inventory*.cpp" = "Project.Inventory"
+"Source/Runtime/Private/InventoryRules.cpp" = "Project.Inventory.Rules"
+```
+
+Precedence is `--test-filter` → exact file path → matching glob → `default_filter`. Paths are case-sensitive and use `/`, relative to the directory containing `.ubmode/`. The nearest config applies; configs do not merge. `*` and `?` match within one path component; `**` matches zero or more whole components. Globs that match a file must agree on the filter unless there is an exact-path rule for that file. Filter values in the map are single automation tokens (letters, digits, dot, underscore or hyphen).
+
+One coverage run uses one filter. If selected files resolve to different filters, run the groups separately or give an explicit filter that covers them all. An unmapped file with no default stops the run instead of selecting the whole suite. Prefer mappings verified by a passing baseline and coverage of the selected code; revisit affected entries when tests change.
+
 ## Swift coverage on a Mac
 
 iOS coverage is produced by Xcode on a Mac. crapper runs the commands below when `swift` or `xcodebuild` is on the path. To score a report that was produced on another machine, put the JSON under `target/coverage/swift/` and pass `--use-existing-coverage`.

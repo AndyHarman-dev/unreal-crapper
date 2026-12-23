@@ -11,6 +11,8 @@ from crapper.ubconfig import (
     find_config,
     load_dryer,
     load_macros,
+    load_settings,
+    resolve_test_filter,
 )
 
 
@@ -20,7 +22,65 @@ def _config(root: Path, text: str) -> Path:
     path.write_text(text, encoding="utf-8")
     find_config.cache_clear()
     load_macros.cache_clear()
+    load_settings.cache_clear()
     return path
+
+
+def test_filter_precedence_is_independent_of_table_order(tmp_path):
+    _config(tmp_path, '''
+[tests]
+default_filter = "Suite.Default"
+[tests.map]
+"Source/**/Door*.cpp" = "Suite.Doors"
+"Source/Private/Door.cpp" = "Suite.Exact"
+"Source/Private/*.cpp" = "Suite.Private"
+''')
+    door = tmp_path / 'Source/Private/Door.cpp'
+    assert resolve_test_filter(door, 'Suite.Override') == 'Suite.Override'
+    assert resolve_test_filter(door) == 'Suite.Exact'
+    assert resolve_test_filter(tmp_path / 'Source/Door.cpp') == 'Suite.Doors'
+    assert resolve_test_filter(tmp_path / 'Source/Mod/Private/DoorLock.cpp') == 'Suite.Doors'
+    assert resolve_test_filter(tmp_path / 'Source/Private/Key.cpp') == 'Suite.Private'
+    assert resolve_test_filter(tmp_path / 'Source/Private/Nested/Key.cpp') == 'Suite.Default'
+    assert resolve_test_filter(tmp_path / 'Plugin/Source/Door.cpp') == 'Suite.Default'
+    assert resolve_test_filter(tmp_path / 'Source/Door.h') == 'Suite.Default'
+
+
+def test_nearest_mapping_is_relative_to_its_own_root_without_inheritance(tmp_path):
+    _config(tmp_path, '[tests]\ndefault_filter = "Suite.Parent"')
+    plugin = tmp_path / 'Plugins/Tools'
+    _config(plugin, '[tests]\nmap = { "Source/Tool?.cpp" = "Suite.Tool" }')
+    assert resolve_test_filter(plugin / 'Source/ToolA.cpp') == 'Suite.Tool'
+    with pytest.raises(ConfigError, match='no automation test filter'):
+        resolve_test_filter(plugin / 'Source/ToolExtra.cpp')
+
+
+def test_agreeing_globs_allowed_conflicting_globs_need_override(tmp_path):
+    config = _config(tmp_path, '''
+[tests.map]
+"**/*.cpp" = "Suite.One"
+"A*.cpp" = "Suite.One"
+"B*.cpp" = "Suite.Two"
+''')
+    assert resolve_test_filter(tmp_path / 'A.cpp') == 'Suite.One'
+    with pytest.raises(ConfigError, match='ambiguous') as caught:
+        resolve_test_filter(tmp_path / 'B.cpp')
+    assert str(config) in str(caught.value) and 'B.cpp' in str(caught.value)
+    assert resolve_test_filter(tmp_path / 'B.cpp', 'Suite.Override') == 'Suite.Override'
+
+
+@pytest.mark.parametrize('bad', [
+    '"glob"', '{ "" = "Suite" }', '{ "../File.cpp" = "Suite" }',
+    '{ "C:/File.cpp" = "Suite" }', '{ "/File.cpp" = "Suite" }',
+    '{ "A//B.cpp" = "Suite" }', '{ "A/**foo.cpp" = "Suite" }',
+    '{ "A.cpp" = [] }', '{ "A.cpp" = "" }', '{ "A.cpp" = "Suite;Quit" }',
+    '{ "A.cpp" = "A+B" }', '{ "*.cpp" = "  " }',
+])
+def test_invalid_mapping_names_config_and_key(tmp_path, bad):
+    path = _config(tmp_path, f'[tests]\nmap = {bad}')
+    with pytest.raises(ConfigError) as caught:
+        load_settings(path)
+    assert str(path) in str(caught.value) and 'tests.map' in str(caught.value)
 
 
 def test_every_macro_setting_is_read(tmp_path):

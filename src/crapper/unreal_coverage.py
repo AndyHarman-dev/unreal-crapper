@@ -215,15 +215,26 @@ def _uproject(files: list[Path], config: Path | None, settings: ubconfig.UnrealS
     return found
 
 
+def _common_test_filter(files: list[Path], override: str | None) -> str:
+    filters: dict[str, Path] = {}
+    try:
+        for file in files:
+            filters.setdefault(ubconfig.resolve_test_filter(file, override), file)
+    except ubconfig.ConfigError as exc:
+        raise CoverageBlocked(str(exc)) from exc
+    if len(filters) != 1:
+        examples = "; ".join(f"{file} -> {chosen!r}" for chosen, file in filters.items())
+        raise CoverageBlocked(
+            f"selected files resolve to different automation filters ({examples}); "
+            "run one group at a time or pass an explicit --test-filter for the whole selection"
+        )
+    return next(iter(filters))
+
+
 def make_setup(files: list[Path], test_filter: str | None) -> Setup:
     config = ubconfig.config_for(files[0])
     settings = ubconfig.load_settings(config)
-    chosen = test_filter or settings.test_filter
-    if not chosen:
-        raise CoverageBlocked(
-            "no automation test filter: pass --test-filter, or set [tests] default_filter in "
-            ".ubmode/unreal.toml (running every test can take hours)"
-        )
+    chosen = _common_test_filter(files, test_filter)
     uproject = _uproject(files, config, settings)
     editor = engine_root(uproject, settings) / "Engine" / "Binaries" / "Win64" / "UnrealEditor-Cmd.exe"
     if not editor.is_file():

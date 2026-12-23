@@ -131,6 +131,33 @@ def test_setup_needs_a_filter_and_the_command_line_has_the_editor_flags(project)
         make_setup([source], None)
 
 
+def test_coverage_resolves_every_source_before_starting_one_editor(project, monkeypatch):
+    root, source = project
+    other = _write(source.with_name('Other.cpp'))
+    second = _write(source.with_name('Gate2.cpp'))
+    config = root / '.ubmode/unreal.toml'
+    _write(config, config.read_text(encoding='utf-8') + '\n[tests.map]\n"Source/**/Gate*.cpp" = "Suite.Mapped"\n')
+    fake = FakeEditor(source)
+    monkeypatch.setattr('crapper.unreal_coverage._run', fake)
+    for files in ([source, other], [other, source]):
+        with pytest.raises(CoverageBlocked, match='different automation filters'):
+            measure(root, files)
+    assert fake.filters == []
+    measure(root, [source, second])
+    measure(root, [other, source], 'Suite.Override')
+    assert fake.filters == ['__ubmode_startup_only__', 'Suite.Mapped', 'Suite.Override']
+
+
+def test_coverage_never_runs_an_unmapped_file_with_its_neighbors_filter(project):
+    root, source = project
+    other = _write(source.with_name('Other.cpp'))
+    config = root / '.ubmode/unreal.toml'
+    text = config.read_text(encoding='utf-8').replace('default_filter = "Game.Gate"', 'map = { "**/Gate.cpp" = "Suite.One" }')
+    _write(config, text)
+    with pytest.raises(CoverageBlocked, match='Other.cpp'):
+        make_setup([source, other], None)
+
+
 def test_results_come_from_index_json(tmp_path):
     assert read_results(tmp_path) is None
     (tmp_path / "index.json").write_text(

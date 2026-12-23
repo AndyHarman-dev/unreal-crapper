@@ -10,9 +10,12 @@ are left alone.
 engine = "C:/Epic/UE_5.8"      # else found from the .uproject's EngineAssociation
 
 [tests]
-default_filter = "Game.Inventory"   # crapper --test-filter overrides it
+default_filter = "Game.Inventory"   # fallback when no file rule applies
 nullrhi = true                 # false for tests that need rendering
 timeout_seconds = 3600         # per editor run
+
+[tests.map]
+"Source/**/Inventory*.cpp" = "Game.Inventory.Unit"
 
 [coverage]
 opencppcoverage = "C:/Program Files/OpenCppCoverage/OpenCppCoverage.exe"
@@ -40,6 +43,7 @@ from __future__ import annotations
 import re
 import tomllib
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 from functools import lru_cache
 from pathlib import Path
 
@@ -47,6 +51,7 @@ CONFIG_NAME = Path(".ubmode") / "unreal.toml"
 _LISTS = ("erase", "stub", "keep")
 _KEYS = frozenset((*_LISTS, "rewrite"))
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_AUTOMATION_FILTER = re.compile(r"[A-Za-z0-9_.-]+")
 
 
 class ConfigError(ValueError):
@@ -110,6 +115,7 @@ class UnrealSettings:
     nullrhi: bool = True  # -nullrhi: faster, breaks tests that need rendering
     timeout_seconds: int = 3600  # per editor run
     opencppcoverage: str | None = None  # OpenCppCoverage.exe; else PATH or the default install
+    test_map: tuple[tuple[str, str], ...] = ()  # (path pattern, filter), relative to config root
 
 
 # table -> key -> (UnrealSettings field, type)
@@ -117,6 +123,7 @@ _SETTINGS = {
     "project": {"uproject": ("uproject", str), "engine": ("engine", str)},
     "tests": {
         "default_filter": ("test_filter", str),
+        "map": ("test_map", dict),
         "nullrhi": ("nullrhi", bool),
         "timeout_seconds": ("timeout_seconds", int),
     },
@@ -152,7 +159,68 @@ def load_settings(config: Path | None) -> UnrealSettings:
     values = {}
     for table, keys in _SETTINGS.items():
         values.update(_table_values(config, table, data.get(table, {}), keys))
+    values["test_map"] = _test_map(config, values.get("test_map", {}))
     return UnrealSettings(**values)
+
+
+def _test_map(config: Path, table: dict) -> tuple[tuple[str, str], ...]:
+    for pattern, test_filter in table.items():
+        if (
+            not pattern.isprintable()
+            or pattern != pattern.strip()
+            or any(char in pattern for char in "\\:[]")
+            or any(part in {"", ".", ".."} or ("**" in part and part != "**") for part in pattern.split("/"))
+        ):
+            raise ConfigError(f"{config}: tests.map {pattern!r} must be a relative /-separated path or glob")
+        if not isinstance(test_filter, str) or not _AUTOMATION_FILTER.fullmatch(test_filter):
+            raise ConfigError(f"{config}: tests.map {pattern!r} needs one filter (letters, digits, dot, underscore or hyphen)")
+    return tuple(table.items())
+
+
+def _matches_test_path(path: str, pattern: str) -> bool:
+    parts = path.split("/")
+    positions = {0}  # offsets where the next glob component can start
+    for component in pattern.split("/"):
+        if component == "**":
+            positions = set(range(min(positions), len(parts) + 1))
+        else:
+            positions = {i + 1 for i in positions if i < len(parts) and fnmatchcase(parts[i], component)}
+        if not positions:
+            return False
+    return len(parts) in positions
+
+
+def _mapped_test_filter(file: Path, config: Path, settings: UnrealSettings) -> str | None:
+    relative = file.relative_to(config.parent.parent).as_posix()
+    rules = settings.test_map
+    for pattern, test_filter in rules:
+        if pattern == relative:
+            return test_filter
+    matches = [(pattern, value) for pattern, value in rules if _matches_test_path(relative, pattern)]
+    if len({value for _, value in matches}) > 1:
+        detail = ", ".join(f"{pattern!r} = {value!r}" for pattern, value in matches)
+        raise ConfigError(f"{config}: ambiguous tests.map rules for {relative}: {detail}; add an exact path or pass --test-filter")
+    return matches[0][1] if matches else None
+
+
+def resolve_test_filter(file: str | Path, override: str | None = None) -> str:
+    """Use an explicit filter, the nearest config's file rule, or its default."""
+    path = Path(file).resolve()
+    if override is not None:
+        if not override.strip():
+            raise ConfigError(f"{path}: --test-filter must not be blank")
+        return override
+    config = find_config(path.parent)
+    settings = load_settings(config)
+    if config is not None and settings.test_map:
+        if chosen := _mapped_test_filter(path, config, settings):
+            return chosen
+    if settings.test_filter and settings.test_filter.strip():
+        return settings.test_filter
+    raise ConfigError(
+        f"no automation test filter for {path}: pass --test-filter or set [tests.map] "
+        "or [tests] default_filter in .ubmode/unreal.toml"
+    )
 
 
 def _table_values(config: Path, table: str, section, keys: dict) -> dict:
